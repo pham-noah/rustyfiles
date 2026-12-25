@@ -862,7 +862,7 @@ fn apps_rows() -> Vec<Entry> {
             dock,
             L::CircleSlash,
             t!("Simgeye orta tıkla görevi sonlandır"),
-            Some(t!("Açıkken orta adada çalışan bir uygulamanın simgesine farenin orta tuşuyla (tekerlek) tıklamak, uygulama menüsündeki \"Görevi sonlandır\" gibi o uygulamanın görevini sormadan sonlandırır; kaydedilmemiş çalışma kaybolur. Kapalıyken ya da uygulama çalışmıyorken orta tıklama yeni bir örnek açar.")),
+            Some(t!("Açıkken orta adada çalışan bir uygulamanın simgesine farenin orta tuşuyla (tekerlek) tıklamak, uygulama menüsündeki \"Görevi sonlandır\" gibi o uygulamanın görevini sormadan sonlandırır; kaydedilmemiş çalışma kaybolur. Kapalıyken orta tıklama, \"Dock simgesine orta tıklayınca uygulama kapansın\" açıksa en son kullanılan pencereyi kapatır; değilse ya da uygulama çalışmıyorsa yeni bir örnek açar.")),
             Control::Switch(|s| s.dock_middle_click_end_task, |s, v| s.dock_middle_click_end_task = v),
         ),
         e(
