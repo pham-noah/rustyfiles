@@ -6,7 +6,7 @@
 //!
 //! THE TIMING is `rf_win::dock::preview::Machine` (pure, tested): this file feeds it the icons' hover events and the preview's own, carries
 //! out what it answers, and sleeps until its next deadline (no polling for the timing). Moving from the icon into the preview keeps it
-//! open, resting on a neighbouring running icon swaps it (crossing one on the way to a card does not), leaving both closes it after 300 ms, a click on an icon closes it, a
+//! open, resting on a neighbouring running icon swaps it (crossing one on the way to a card does not), leaving both closes it after the close delay (300 ms by default, issue 6202), a click on an icon closes it, a
 //! right click replaces it with the menu (the menu blocks the machine while it is open), and it closes when the dock hides.
 //!
 //! IT IS NEVER ACTIVATED AND NEVER TAKES THE KEYBOARD. The dock's panels are activated (they need the keys); this is not a panel. Its
@@ -18,7 +18,7 @@
 //! THE WINDOW is made when the first preview is due and kept hidden afterwards. While it is open one 100 ms look removes the cards of
 //! windows that have closed (the x, or the program itself), closes the preview when the dock hides or the monitor changes, and reads the
 //! real pointer: the toolkit's hover events do not report a pointer that leaves a window (Windows sends the window no last move), so
-//! when the pointer is on neither the preview nor the dock's glass the look tells the machine that it left both and the 300 ms of grace
+//! when the pointer is on neither the preview nor the dock's glass the look tells the machine that it left both and the close grace
 //! runs from there. Closed, nothing runs. There is no easing: DWM draws the pictures at full strength, so a fading card would show its
 //! picture first.
 //!
@@ -48,7 +48,7 @@ use crate::glass_watch::{self, PopupGlass};
 use crate::settings::Settings;
 
 /// How often an open preview looks at its windows, the dock and the pointer. The pointer is read here because the toolkit does not
-/// tell when it leaves a window (see `preview::pointer_away`), and the machine's 300 ms of grace should not be followed by a long wait
+/// tell when it leaves a window (see `preview::pointer_away`), and the machine's close grace should not be followed by a long wait
 /// for the next look.
 const LOOK_EVERY: Duration = Duration::from_millis(100);
 
@@ -100,10 +100,16 @@ struct PreviewHost {
 
 impl Global for PreviewHost {}
 
+fn close_grace(cx: &App) -> u64 {
+    cx.try_global::<Settings>().map_or(preview::GRACE_MS, |s| u64::from(s.dock_preview_close_ms))
+}
+
 fn host_g(cx: &mut App) -> &mut PreviewHost {
     if !cx.has_global::<PreviewHost>() {
+        let mut machine = Machine::new();
+        machine.set_grace(close_grace(cx));
         cx.set_global(PreviewHost {
-            machine: Machine::new(),
+            machine,
             info: None,
             refs: Vec::new(),
             rect: Rect::default(),
@@ -118,6 +124,21 @@ fn host_g(cx: &mut App) -> &mut PreviewHost {
         });
     }
     cx.global_mut::<PreviewHost>()
+}
+
+/// Hands the close-delay setting to the machine when settings reload (issue 6202).
+/// If no preview host exists yet, `host_g` reads the setting when it creates one.
+pub fn sync_grace(cx: &mut App) {
+    if !cx.has_global::<PreviewHost>() {
+        return;
+    }
+    let ms = close_grace(cx);
+    let host = cx.global_mut::<PreviewHost>();
+    let before = host.machine.grace();
+    host.machine.set_grace(ms);
+    if host.machine.grace() != before {
+        rearm(cx);
+    }
 }
 
 fn enabled(cx: &App) -> bool {
@@ -372,30 +393,32 @@ fn show_now(key: String, started: Instant, cx: &mut App) {
     sources.resize(alive.len(), None);
     let unknown = sources.iter().take(cards.len()).filter(|s| s.is_none()).count();
     let probe_took = probe_started.elapsed();
-    // Never taller than the room above the dock: a layout that would not fit has its boxes capped (the rows are not cut off).
+    // Never taller than the room beside the dock: a layout that would not fit has its boxes capped (the rows are not cut off).
+    use rf_win::dock::layout::DockEdge;
+    let edge = host::dock_edge(cx);
     let dock = host::size_on(host::active(cx), cx);
     let near = cx.try_global::<crate::settings::Settings>().is_some_and(|s| s.dock_preview_near);
     // The near setting places the preview close to the glass (or clear of the grown icon under it) instead of the pop-up gap,
-    // on a bottom or a vertical dock alike.
+    // on the bottom, the top or a side edge alike.
     let near_gap = preview::preview_gap(info.reach, dock);
-    let layout = if near && host::vertical(cx) {
-        preview::layout_in(&sources, preview::room_beside_with_gap(glass.left, scale, near_gap, work), work.height() as f32 / scale)
-    } else if near {
-        preview::layout_in(&sources, work.width() as f32 / scale, preview::room_above_with_gap(glass.top, scale, near_gap, work))
-    } else {
-        preview::layout_in(&sources, work.width() as f32 / scale, if host::vertical(cx) { work.height() as f32 / scale } else { preview::room_above(glass.top, scale, dock, work) })
+    let gap = if near { near_gap } else { preview::icon_gap(dock) };
+    // (the room is measured along the way the preview stands off the dock; mirrored edges are measured as their twin)
+    let (full_w, full_h) = (work.width() as f32 / scale, work.height() as f32 / scale);
+    let room = |px: i32| ((px as f32 / scale) - gap).max(1.0);
+    let (room_w, room_h) = match edge {
+        DockEdge::Bottom => (full_w, room(glass.top - work.top)),
+        DockEdge::Top => (full_w, room(work.bottom - glass.bottom)),
+        DockEdge::Right => (room(glass.left - work.left), full_h),
+        DockEdge::Left => (room(work.right - glass.right), full_h),
     };
+    let layout = preview::layout_in(&sources, room_w, room_h);
     let size = layout.size();
-    let rect = if host::vertical(cx) {
-        if near {
-            preview::beside_icon_with_gap(info.anchor_x.round() as i32, glass.left, size, scale, near_gap, work)
-        } else {
-            preview::beside_icon(info.anchor_x.round() as i32, glass.left, size, scale, dock, work)
-        }
-    } else if near {
-        preview::above_icon_with_gap(info.anchor_x.round() as i32, glass.top, size, scale, near_gap, work)
-    } else {
-        preview::above_icon(info.anchor_x.round() as i32, glass.top, size, scale, dock, work)
+    let at = info.anchor_x.round() as i32;
+    let rect = match edge {
+        DockEdge::Bottom => preview::above_icon_with_gap(at, glass.top, size, scale, gap, work),
+        DockEdge::Top => preview::below_icon_with_gap(at, glass.bottom, size, scale, gap, work),
+        DockEdge::Right => preview::beside_icon_with_gap(at, glass.left, size, scale, gap, work),
+        DockEdge::Left => preview::beside_icon_right_with_gap(at, glass.right, size, scale, gap, work),
     };
     let dark = info.glass.borrow().dark();
     let (count, hidden, anchor) = (cards.len(), grid.hidden, info.anchor_x.round() as i32);
@@ -483,7 +506,7 @@ fn look_once(generation: u64, cx: &mut App) -> bool {
         && {
             let edge = host::dock_edge(cx);
             let axes = |r| rf_win::dock::layout::edge_axes(r, edge);
-            let pointer = if host::vertical(cx) { (cursor.1, cursor.0) } else { cursor };
+            let pointer = host::logical_point(cursor, edge);
             // Every island glass counts as the dock here. A running app on the left island opens this same preview and
             // counting only the middle glass closed it while the pointer still rested on that icon (issue 5443).
             let mut glasses = vec![axes(glass)];
@@ -730,10 +753,12 @@ impl Render for PreviewView {
         let (card_hot, secondary, text) = (pal.hover_fill().hsla(), pal.text_secondary().hsla(), pal.text().hsla());
         // (the tile behind the app's large icon, for a window that has no live picture)
         let icon_tile = if dark { with_alpha(rgb(0x000000).into(), 0.28) } else { with_alpha(rgb(0x000000).into(), 0.10) };
+        let font = host::dock_font(cx);
         let mut root = div()
             .id("hover-preview")
             .relative()
             .size_full()
+            .when_some(font, |d, f| d.font_family(f))
             .bg(fill)
             .text_color(text)
             .text_size(px(12.))
@@ -842,6 +867,17 @@ mod tests {
         let back = crate::settings::Settings::parse_lenient_pub(&toml::to_string_pretty(&off).unwrap()).unwrap();
         assert!(!back.dock_hover_previews, "off survives a save and a load");
         assert!(crate::settings::Settings::parse_lenient_pub("dock_hover_previews = \"nein\"\n").unwrap().dock_hover_previews, "a wrong value falls back to the default");
+    }
+
+    #[test]
+    fn the_preview_close_delay_defaults_to_300_and_survives_save_and_load() {
+        assert_eq!(crate::settings::Settings::default().dock_preview_close_ms, 300);
+        assert_eq!(crate::settings::Settings::parse_lenient_pub("theme = \"dark\"\n").unwrap().dock_preview_close_ms, 300, "a file without the key gives 300");
+        assert_eq!(crate::settings::Settings::parse_lenient_pub("dock_preview_close_ms = \"fast\"\n").unwrap().dock_preview_close_ms, 300, "a wrong value falls back to the default");
+        assert_eq!(crate::settings::Settings::parse_lenient_pub("dock_preview_close_ms = -50\n").unwrap().dock_preview_close_ms, 300, "a negative value falls back to the default");
+        let custom = crate::settings::Settings { dock_preview_close_ms: 400, ..Default::default() };
+        let back = crate::settings::Settings::parse_lenient_pub(&toml::to_string_pretty(&custom).unwrap()).unwrap();
+        assert_eq!(back.dock_preview_close_ms, 400, "custom close delay survives a save and a load");
     }
 
     #[test]

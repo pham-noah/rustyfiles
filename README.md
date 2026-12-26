@@ -194,7 +194,8 @@ The index stores each different name once: a drive with 4.8 million entries but 
 different names takes 61 MB. A folder watcher keeps it current while rustyfiles runs; between runs,
 NTFS's change journal (read without administrator rights) says which folders changed, so a start
 lists only those again: 0.2 s for C: here, where a walk takes 30 s. App data, caches,
-`node_modules` and `.git` are left out; a search started inside one walks the disk:
+`node_modules` and `.git` are left out (each can be let in, under Settings > Search); a search
+started inside one walks the disk:
 
 | `*.dll` under `C:\Windows` (342,492 items, 116,851 folders, cache warm) | Time |
 |---|--:|
@@ -446,7 +447,7 @@ back if something goes wrong, and uninstalling puts everything back.
   for rounded corners.
 - **Dock style** (Settings › Dock): separate islands or one bar, and the apps can sit right beside
   Start and search.
-- **HyperIsland** (Settings › Dock › HyperIsland, off by default): the middle island grows upwards to
+- **HyperIsland** (Settings › Dock › HyperIsland, off by default): a capsule rises above the middle island to
   show what just changed: the volume, the brightness, the song that started (with a seek bar), a
   headset, the charger, the keyboard language, a USB drive that is safe to remove, and long copies,
   moves and downloads with their progress.

@@ -321,6 +321,8 @@ pub mod default_fm {
             .map_err(|e| anyhow::anyhow!("xdg-mime (xdg-utils) could not be started: {e}"))?
             .success();
         anyhow::ensure!(ok, "xdg-mime could not set the default file manager");
+        let _ = crate::dbus::filemanager1::install_service(launch);
+        crate::dbus::filemanager1::sync_registration(true);
         Ok(())
     }
 
@@ -344,6 +346,8 @@ pub mod default_fm {
     }
 
     pub fn disable(_classes: &str) -> anyhow::Result<()> {
+        crate::dbus::filemanager1::remove_service();
+        crate::dbus::filemanager1::sync_registration(false);
         let Some(path) = dirs::config_dir().map(|d| d.join("mimeapps.list")) else { return Ok(()) };
         let Ok(text) = std::fs::read_to_string(&path) else { return Ok(()) };
         let new = without_us(&text);
@@ -438,6 +442,7 @@ pub mod dnd {
     ) -> anyhow::Result<DropEffect> {
         Ok(DropEffect(0))
     }
+    pub fn drag_out_large(_owner: isize, _ui_thread: u32, _members: Vec<PathBuf>) -> anyhow::Result<DropEffect> { Ok(DropEffect(0)) }
     pub fn is_invalid_drop(sources: &[PathBuf], dest: &Path) -> bool {
         if sources.is_empty() {
             return true;
@@ -483,6 +488,9 @@ pub mod dock {
         #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
         #[serde(rename_all = "lowercase")]
         pub enum DockEdge { #[default] Bottom, Top, Left, Right }
+        impl DockEdge {
+            pub fn is_vertical(self) -> bool { matches!(self, DockEdge::Left | DockEdge::Right) }
+        }
         #[derive(Debug, Clone, Copy, Default)]
         pub struct Rect { pub left: i32, pub top: i32, pub right: i32, pub bottom: i32 }
         impl Rect {
@@ -498,6 +506,7 @@ pub mod dock {
         }
         pub fn set_radius(_r: f32) {}
         pub fn set_edge_gap(_g: f32) {}
+        pub fn set_icon_gap(_g: f32) {}
         pub fn margin_bottom() -> f32 { 4.0 }
     }
     pub mod magnify {
@@ -646,6 +655,8 @@ pub mod folder_custom {
     pub fn folder_icon_info(_dir: &Path) -> Option<FolderIcon> { None }
     pub fn pick_icon(_owner: isize, _file: &str, _index: i32) -> Option<(String, i32)> { None }
     pub fn set_folder_icon(_dir: &Path, _icon: Option<(&str, i32)>) -> anyhow::Result<()> { Ok(()) }
+    pub fn folder_tags(_dir: &Path) -> Vec<String> { Vec::new() }
+    pub fn set_folder_tags(_dir: &Path, _tags: &[String]) -> anyhow::Result<()> { Ok(()) }
     pub fn icon_on_another_computer(_icon: &Path, _from: Option<&Path>) -> bool { false }
 }
 
@@ -740,19 +751,35 @@ pub mod internet_shortcut {
     #[derive(Debug, Clone, Default)]
     pub struct InternetShortcut {
         pub url: String,
+        pub icon: Option<(String, i32)>,
     }
     pub fn read(path: &Path) -> Result<InternetShortcut, String> {
         let txt = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
+        let mut url = String::new();
+        let mut icon_file = None;
+        let mut icon_index = 0;
         for line in txt.lines() {
-            if let Some(u) = line.trim().strip_prefix("URL=") {
-                return Ok(InternetShortcut { url: u.trim().to_string() });
+            let trimmed = line.trim();
+            if let Some(u) = trimmed.strip_prefix("URL=") {
+                url = u.trim().to_string();
+            } else if let Some(f) = trimmed.strip_prefix("IconFile=") {
+                let f = f.trim();
+                if !f.is_empty() {
+                    icon_file = Some(f.to_string());
+                }
+            } else if let Some(i) = trimmed.strip_prefix("IconIndex=") {
+                icon_index = i.trim().parse::<i32>().unwrap_or(0);
             }
         }
-        Ok(InternetShortcut::default())
+        Ok(InternetShortcut { url, icon: icon_file.map(|f| (f, icon_index)) })
     }
-    pub fn save(path: &Path, _shortcut: &InternetShortcut, url: &str) -> Result<InternetShortcut, String> {
-        std::fs::write(path, format!("[InternetShortcut]\nURL={url}\n")).map_err(|e| e.to_string())?;
-        Ok(InternetShortcut { url: url.to_string() })
+    pub fn save(path: &Path, _shortcut: &InternetShortcut, url: &str, icon: Option<(&str, i32)>) -> Result<InternetShortcut, String> {
+        let mut body = format!("[InternetShortcut]\nURL={url}\n");
+        if let Some((file, index)) = icon {
+            body.push_str(&format!("IconFile={file}\nIconIndex={index}\n"));
+        }
+        std::fs::write(path, body).map_err(|e| e.to_string())?;
+        Ok(InternetShortcut { url: url.to_string(), icon: icon.map(|(f, i)| (f.to_string(), i)) })
     }
 }
 
@@ -796,8 +823,8 @@ pub mod localized {
     pub fn is_known(_p: &Path) -> bool { false }
     // (a network place GVfs connected is "docs on nas" in the breadcrumb and the tab title, not its mount folder's
     // "smb-share:server=nas,share=docs")
-    pub fn folder_label(p: &Path, _attrs: Option<u32>) -> Option<std::sync::Arc<str>> { crate::gvfs::mount_label(p).map(Into::into) }
-    pub fn label_if_known(p: &Path) -> Option<std::sync::Arc<str>> { crate::gvfs::mount_label(p).map(Into::into) }
+    pub fn folder_label(p: &Path, _attrs: Option<u32>) -> Option<std::sync::Arc<str>> { crate::gvfs::mount_label(p).or_else(|| crate::kio::mount_label(p)).map(Into::into) }
+    pub fn label_if_known(p: &Path) -> Option<std::sync::Arc<str>> { crate::gvfs::mount_label(p).or_else(|| crate::kio::mount_label(p)).map(Into::into) }
     pub fn warm<I: IntoIterator<Item = PathBuf>>(_dirs: I) -> usize { 0 }
 }
 
@@ -813,6 +840,9 @@ pub mod nameindex {
         &[".git", "node_modules", "target", ".cache", "__pycache__"]
     }
     pub fn set_excluded(dirs: &[PathBuf]) { crate::indexer::set_excluded(dirs); }
+    /// (none to switch off: what else is left out is KDE's setting)
+    pub fn optional_excluded_names() -> &'static [&'static str] { &[] }
+    pub fn set_let_in(_names: &[String]) {}
 }
 
 pub mod neighbours {
@@ -835,8 +865,11 @@ pub mod network {
         pub remark: String,
         pub printer: bool,
     }
-    pub fn server_root(_p: &Path) -> Option<String> { None }
-    pub fn shares(_server: &str) -> std::io::Result<Vec<Share>> { Ok(Vec::new()) }
+    pub fn server_root(p: &Path) -> Option<String> { crate::gvfs::server_root(p) }
+    pub fn shares(server: &str) -> std::io::Result<Vec<Share>> {
+        crate::gvfs::shares(server, None, std::time::Duration::from_secs(30))
+            .map(|shares| shares.into_iter().map(|name| Share { name, remark: String::new(), printer: false }).collect())
+    }
     /// The link toward the outside and its rate in Mbit/s, as on Windows: the interface of the default route
     /// (/proc/net/route), Wi-Fi when it has a `wireless` folder in sysfs (its transmit rate from `iw`), else Ethernet's
     /// `speed`. Issue 2: Ferry's speed estimate had no link to start from on Linux.
@@ -872,7 +905,7 @@ pub mod network {
         assert_eq!(wifi_rate("Not connected.\n"), None);
     }
     /// Linux: the network places GVfs has connected ("docs on nas"), in the sidebar's Network section.
-    pub fn network_shortcuts() -> Vec<(String, PathBuf)> { crate::gvfs::mounts() }
+    pub fn network_shortcuts() -> Vec<(String, PathBuf)> { [crate::gvfs::mounts(), crate::kio::mounts()].concat() }
     pub fn map_drive_dialog(_owner: isize) {}
     pub fn disconnect_drive_dialog(_owner: isize) {}
     /// The Windows windows the Network menu starts. Linux has none of them: the menu's items do nothing here.
@@ -896,6 +929,13 @@ pub mod overlays {
     use std::sync::atomic::AtomicBool;
     pub fn indexes(_dir: &Path, _names: Vec<String>, _cancel: Arc<AtomicBool>) -> Vec<(String, i32)> { Vec::new() }
     pub fn picture(_index: i32, _size: u32) -> Option<crate::thumbs::Bgra> { None }
+}
+
+pub mod syncstatus {
+    use std::path::Path;
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
+    pub fn read(_dir: &Path, _names: Vec<String>, _cancel: Arc<AtomicBool>) -> Vec<(String, rf_core::syncstate::SyncStatus)> { Vec::new() }
 }
 
 pub mod pkgverbs {
@@ -965,84 +1005,6 @@ pub mod preview_host {
     pub fn media_reposition(_rect: [i32; 4]) {}
     pub fn media_state() -> Option<MediaState> { None }
     pub fn media_set_sound(_volume: f32, _muted: bool) {}
-}
-
-pub mod propcols {
-    use std::path::{Path, PathBuf};
-    use std::sync::Arc;
-    use std::sync::atomic::AtomicBool;
-    use std::time::Duration;
-    use rf_core::propcols::{PropCell, PropKind};
-
-    pub const COMMENT: &str = "System.Comment";
-    pub const LINK_TARGET: &str = "System.Link.TargetParsingPath";
-
-    #[derive(Debug, Clone)]
-    pub struct PropInfo {
-        pub canonical: String,
-        pub display: String,
-        pub kind: PropKind,
-        pub default_width: u16,
-        pub multiple: bool,
-    }
-
-    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    pub enum Listing { Viewable, Column }
-
-    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    pub enum ReadFail { Timeout, Unavailable, OnlineOnly }
-
-    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    pub enum BatchEnd { Finished, Cancelled, Stalled }
-
-    pub trait PropSource: Send + Sync {
-        fn read(&self, path: &Path, names: &[Arc<str>]) -> Result<Vec<PropCell>, ReadFail>;
-    }
-
-    pub struct SystemSource;
-    impl SystemSource {
-        pub fn new(_limit: Duration) -> Self { Self }
-        pub fn with_flags(_limit: Duration, _flags: i32) -> Self { Self }
-    }
-    impl PropSource for SystemSource {
-        fn read(&self, _path: &Path, _names: &[Arc<str>]) -> Result<Vec<PropCell>, ReadFail> {
-            Err(ReadFail::Unavailable)
-        }
-    }
-
-    #[derive(Debug, Clone)]
-    pub struct QueueJob {
-        pub path: PathBuf,
-        pub size: u64,
-        pub modified_ms: i64,
-    }
-
-    pub struct Done {
-        pub job: QueueJob,
-        pub names: Arc<[Arc<str>]>,
-        pub result: Result<Vec<PropCell>, ReadFail>,
-    }
-
-    pub struct ReadQueue;
-    impl ReadQueue {
-        pub fn new(_src: Arc<dyn PropSource>, _sink: impl Fn(Done) + Send + Sync + 'static) -> Self { Self }
-        pub fn replace(&self, _names: Arc<[Arc<str>]>, _jobs: Vec<QueueJob>) {}
-        pub fn clear(&self) {}
-        pub fn waiting(&self) -> usize { 0 }
-        pub fn paused(&self) -> bool { false }
-    }
-
-    pub fn list_properties(_which: Listing) -> Vec<PropInfo> { Vec::new() }
-    pub fn describe(names: &[Arc<str>]) -> Vec<Option<PropInfo>> { vec![None; names.len()] }
-    pub fn read_batch<T>(
-        _src: &dyn PropSource,
-        _jobs: impl IntoIterator<Item = (T, PathBuf)>,
-        _names: &[Arc<str>],
-        _cancel: &AtomicBool,
-        _on_result: impl FnMut(T, Result<Vec<PropCell>, ReadFail>),
-    ) -> BatchEnd {
-        BatchEnd::Finished
-    }
 }
 
 pub mod recycle_settings {
@@ -1317,7 +1279,15 @@ pub mod shellfolder {
     pub fn display_name(_parsing: &str) -> Option<String> { None }
     pub fn parent(_parsing: &str) -> Option<Place> { None }
     pub fn devices() -> Vec<ShellChild> { Vec::new() }
-    pub fn list(_parsing: &str, _cancel: &dyn Fn() -> bool, _on_batch: &mut dyn FnMut(Vec<ShellChild>)) -> anyhow::Result<usize> { Ok(0) }
+    /// Linux has one shell folder: Network, the computers that announce themselves (discovery.rs). A computer's `parsing`
+    /// is its `smb://` address, which the app connects when it is opened.
+    pub fn list(parsing: &str, cancel: &dyn Fn() -> bool, on_batch: &mut dyn FnMut(Vec<ShellChild>)) -> anyhow::Result<usize> {
+        if !parsing.eq_ignore_ascii_case(NETWORK) {
+            return Ok(0);
+        }
+        let child = |c: crate::discovery::Computer| ShellChild { name: c.name, parsing: c.uri, is_folder: true, fs_path: None, size: None, modified_ms: None, created_ms: None };
+        crate::discovery::computers(cancel, &mut |found| on_batch(found.into_iter().map(child).collect()))
+    }
     pub fn to_lines(_children: &[ShellChild]) -> String { String::new() }
     pub fn from_lines(_s: &str) -> Vec<ShellChild> { Vec::new() }
     pub fn copy_out(_sources: &[String], _dest: &std::path::Path) -> anyhow::Result<bool> { Ok(false) }
@@ -1464,6 +1434,7 @@ pub mod sysparams {
 pub mod sysstatus {}
 pub mod taskbar_autohide {
     pub const NOTE_FILE: &str = "taskbar-autohide-before";
+    pub const RELEASE_ARG: &str = "--release-taskbar-autohide";
 }
 pub mod taskbar_hide {}
 
@@ -1490,6 +1461,7 @@ pub mod tray {
     pub fn set_handler(_f: impl Fn(TrayEvent) + Send + 'static) {}
     pub fn show(_labels: Labels) {}
     pub fn hide() {}
+    pub fn leave() {}
     pub fn set_icon_file(_file: Option<&str>) {}
     pub fn set_icon_resource(_id: u16) {}
     pub fn notify(title: &str, body: &str) {
@@ -1851,22 +1823,12 @@ pub mod convert {
 }
 
 pub mod convert_audio {
-    use std::path::{Path, PathBuf};
-    use rf_convert::{AudioFormat, AudioOptions};
-
-    pub fn convert_file(
-        _source: &Path,
-        _format: AudioFormat,
-        _options: &AudioOptions,
-        _on_dest: &dyn Fn(&Path),
-        _progress: &mut dyn FnMut(f32),
-        _cancel: &dyn Fn() -> bool,
-    ) -> anyhow::Result<Option<PathBuf>> {
-        anyhow::bail!("audio conversion is not implemented on Linux yet")
-    }
+    // The conversion itself is ffmpeg's (ffmpeg_audio.rs).
+    pub use crate::ffmpeg_audio::convert_file;
 }
 
 pub mod convert_video {
+    pub use crate::ffmpeg_video::{Reporter, Stopped, available, run};
     pub fn encoders() -> rf_convert::Encoders { rf_convert::Encoders::default() }
     pub fn encoders_cached() -> rf_convert::Encoders { rf_convert::Encoders::default() }
     pub fn default_options() -> rf_convert::VideoOptions { rf_convert::VideoOptions::default() }

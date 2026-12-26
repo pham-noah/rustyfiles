@@ -622,7 +622,7 @@ enum SelfTest {
 
     /// 12. what can't be copied stops the copy, and a move to another disk keeps its source
     /// (issue 712): a folder holding a file nobody may read, copied, then moved onto an exFAT
-    /// disk image; readable again, the move goes through.
+    /// disk image; readable again, the move goes through. Undo takes back what was done before.
     private static func unreadable(_ root: URL, then done: @escaping () -> Void) {
         let fm = FileManager.default
         let src = root.appendingPathComponent("locked"), to = root.appendingPathComponent("e")
@@ -632,10 +632,31 @@ enum SelfTest {
         fm.createFile(atPath: src.appendingPathComponent("a.txt").path, contents: Data("a".utf8))
         fm.createFile(atPath: secret.path, contents: Data("s".utf8), attributes: [.posixPermissions: 0])
         func readable() { try? fm.setAttributes([.posixPermissions: 0o644], ofItemAtPath: secret.path) }
+        func names(_ dir: URL) -> [String] {
+            ((try? fm.contentsOfDirectory(atPath: dir.path)) ?? []).filter { !$0.hasPrefix(".") }.sorted()
+        }
+        let whole = root.appendingPathComponent("whole"), twin = root.appendingPathComponent("twin/whole")
+        for d in [whole, twin] { try? fm.createDirectory(at: d, withIntermediateDirectories: true) }
+        let um = FileUndo.shared.manager
+        um.removeAllActions()
         var copied = false
-        Transfer(.copy, [src], into: to).start(window: nil) { _ in copied = true }
+        for items in [[whole, twin], [src], [secret]] {
+            Transfer(.copy, items, into: to).start(window: nil) { _ in copied = true }
+        }
         DispatchQueue.main.asyncAfter(deadline: .now() + 1) {
             check(!copied, "a copy that can't read a file does not finish as done")
+            check(names(to.appendingPathComponent("whole")).isEmpty, "a folder is not copied into another one of its name")
+            // the user gives the name of the incomplete copy to another folder
+            let theirs = to.appendingPathComponent("locked")
+            try? fm.removeItem(at: theirs)
+            try? fm.createDirectory(at: theirs, withIntermediateDirectories: true)
+            for _ in 1...2 { um.undo() }
+            check(names(to) == ["locked"], "undo takes back what a failed copy made, and nothing else")
+            check(!um.canUndo, "a copy that made nothing leaves nothing to undo")
+            // (out of the Trash again)
+            for _ in 1...2 { um.redo() }
+            check(names(to) == ["locked", "whole"], "redo brings back what a failed copy made")
+            um.removeAllActions()
             let image = root.appendingPathComponent("disk.dmg"), volume = root.appendingPathComponent("volume")
             guard hdiutil(["create", "-size", "8m", "-fs", "ExFAT", "-volname", "RFTEST", image.path]),
                   hdiutil(["attach", "-nobrowse", "-mountpoint", volume.path, image.path]) else {
@@ -644,9 +665,12 @@ enum SelfTest {
                 return done()
             }
             var moved = false
-            Transfer(.move, [src], into: volume).start(window: nil) { _ in moved = true }
+            Transfer(.move, [whole, src], into: volume).start(window: nil) { _ in moved = true }
             DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
                 check(!moved && fm.fileExists(atPath: secret.path), "a move to another disk that can't copy a file keeps its source")
+                check(names(volume) == ["locked", "whole"], "a move to another disk that fails keeps what it moved")
+                um.undo()
+                check(names(volume).isEmpty && fm.fileExists(atPath: whole.path), "undo takes back a move that failed")
                 readable()
                 try? fm.removeItem(at: volume.appendingPathComponent("locked"))
                 var made: [URL] = []
@@ -656,8 +680,51 @@ enum SelfTest {
                           && (try? String(contentsOf: volume.appendingPathComponent("locked/sub/secret.txt"), encoding: .utf8)) == "s",
                           "a move to another disk that copied everything deletes its source")
                     _ = hdiutil(["detach", volume.path])
-                    done()
+                    stopped(root, then: done)
                 }
+            }
+        }
+    }
+
+    /// 12b. Stop deletes only what the copy wrote. While four copies of a folder run, another folder takes the name of
+    /// the first, and a file is put into the second. The fourth goes on, and finds another file where its next one goes.
+    private static func stopped(_ root: URL, then done: @escaping () -> Void) {
+        let fm = FileManager.default
+        let dir = root.appendingPathComponent("stop"), src = dir.appendingPathComponent("Photos"), files = ["1.bin", "2.bin"]
+        let to = ["taken", "shared", "plain", "next"].map { dir.appendingPathComponent($0 + "/Photos") }
+        let theirs = dir.appendingPathComponent("theirs/Photos"), twice = dir.appendingPathComponent("twice")
+        for d in [src, theirs, twice] + to.map({ $0.deletingLastPathComponent() }) {
+            try? fm.createDirectory(at: d, withIntermediateDirectories: true)
+        }
+        for n in files {
+            try? Data(repeating: 7, count: 12_000_000).write(to: src.appendingPathComponent(n))
+            fm.createFile(atPath: theirs.appendingPathComponent(n).path, contents: Data("m".utf8))
+        }
+        func text(_ u: URL) -> String? { try? String(contentsOf: u, encoding: .utf8) }
+        // (with a speed limit the bytes are written, not cloned: each file takes a second and a half)
+        let limit = AppSettings.copyLimit
+        AppSettings.copyLimit = 8
+        let copies = to.map { Transfer(.copy, [src], into: $0.deletingLastPathComponent()) }
+        for c in copies { c.start(window: nil) { _ in } }
+        AppSettings.copyLimit = limit
+        Transfer(.copy, [theirs, src], into: twice).start(window: nil) { _ in }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1) {
+            check(to.allSatisfy { fm.fileExists(atPath: $0.path) }, "the copies are part-way")
+            check((try? fm.contentsOfDirectory(atPath: twice.appendingPathComponent("Photos").path).sorted()) == files,
+                  "a folder is not copied into another one of its name")
+            try? fm.moveItem(at: to[0], to: dir.appendingPathComponent("aside"))
+            try? fm.moveItem(at: theirs, to: to[0])
+            let mine = to[1].appendingPathComponent("mine.txt")
+            let next = files.map { to[3].appendingPathComponent($0) }.first { !fm.fileExists(atPath: $0.path) }
+            for u in [mine, next] { if let u { fm.createFile(atPath: u.path, contents: Data("m".utf8)) } }
+            for c in copies.dropLast() { c.cancelled = true }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2) {
+                check(files.allSatisfy { text(to[0].appendingPathComponent($0)) == "m" },
+                      "Stop leaves another folder of the name alone")
+                check(fm.fileExists(atPath: mine.path), "Stop deletes nothing when something else is in the new folder")
+                check(!fm.fileExists(atPath: to[2].path), "Stop deletes a half copied folder")
+                check(next.flatMap(text) == "m", "a copy with a speed limit does not overwrite a file that is there by then")
+                done()
             }
         }
     }
@@ -665,6 +732,10 @@ enum SelfTest {
     /// 13. links are checked as links: a folder holding a link to nothing arrives whole on an
     /// APFS image, so its move removes the source, and a copy of it back passes Check copies.
     private static func links(_ root: URL, then done: @escaping () -> Void) {
+        archiveLinks(root) { diskLinks(root, then: done) }
+    }
+
+    private static func diskLinks(_ root: URL, then done: @escaping () -> Void) {
         let fm = FileManager.default
         let src = root.appendingPathComponent("links")
         try? fm.createDirectory(at: src, withIntermediateDirectories: true)
@@ -695,6 +766,69 @@ enum SelfTest {
                 _ = hdiutil(["detach", volume.path])
                 done()
             }
+        }
+    }
+
+    private final class LeftOutTold: LeftOutListener, @unchecked Sendable {
+        private let lock = NSLock()
+        private var told: [String] = []
+        var lines: [String] { lock.withLock { told } }
+        func linksLeftOut(place: String, count: UInt64) { lock.withLock { told.append("\(place) \(count)") } }
+    }
+
+    /// 13b. links and permissions out of an archive: one link leads to a file beside it, one out of the folder.
+    private static func archiveLinks(_ root: URL, then done: @escaping () -> Void) {
+        let fm = FileManager.default
+        let src = root.appendingPathComponent("packed"), zip = root.appendingPathComponent("packed.zip"), out = root.appendingPathComponent("unpacked")
+        try? fm.createDirectory(at: src, withIntermediateDirectories: true)
+        fm.createFile(atPath: src.appendingPathComponent("run.sh").path, contents: Data("ok".utf8), attributes: [.posixPermissions: 0o755])
+        try? fm.createSymbolicLink(atPath: src.appendingPathComponent("in").path, withDestinationPath: "run.sh")
+        try? fm.createSymbolicLink(atPath: src.appendingPathComponent("out").path, withDestinationPath: "/etc/hosts")
+        // (fine by itself, until it comes into a folder that has a link named "own")
+        try? fm.createSymbolicLink(atPath: src.appendingPathComponent("via").path, withDestinationPath: "../own/hosts")
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/usr/bin/zip")
+        p.arguments = ["-qry", zip.path, "packed"]
+        p.currentDirectoryURL = root
+        try? p.run()
+        p.waitUntilExit()
+        // (kept for the rest of the tests: the app's own would put a message over the window)
+        let told = LeftOutTold()
+        setLeftOutListener(listener: told)
+        _ = try? Archive.open(path: zip.path, password: nil).extractAll(dest: out.path)
+        check(told.lines == ["packed.zip 1"], "the app is told of a link that an extraction left out")
+        let made = out.appendingPathComponent("packed")
+        func leads(_ name: String) -> String? { try? fm.destinationOfSymbolicLink(atPath: made.appendingPathComponent(name).path) }
+        check(leads("in") == "run.sh" && leads("out") == nil, "a link in an archive is made, one that leads outside is left out")
+        check(fm.isExecutableFile(atPath: made.appendingPathComponent("run.sh").path), "a script out of an archive can still be run")
+        // a downloaded archive, and a drag of one file out of it
+        let mark = "0081;00000000;Safari;", dragged = root.appendingPathComponent("dragged.sh")
+        setxattr(zip.path, "com.apple.quarantine", mark, mark.utf8.count, 0, 0)
+        guard let arc = try? Archive.open(path: zip.path, password: nil) else {
+            check(false, "a downloaded archive opens")
+            return done()
+        }
+        let promise = ArchiveDrag.provider(arc, inner: "packed/run.sh", isDir: false)
+        ArchivePromises.shared.filePromiseProvider(promise, writePromiseTo: dragged) { _ in }
+        check(fm.isExecutableFile(atPath: dragged.path) && getxattr(dragged.path, "com.apple.quarantine", nil, 0, 0, 0) == mark.utf8.count,
+              "a script dragged out of a downloaded archive is marked as a download too")
+        // into folders with a link of the user's: dragged to another app, and pasted or dropped in this one
+        let finder = root.appendingPathComponent("finder"), here = root.appendingPathComponent("here"), scratch = ArchiveStore.scratchFolder()
+        for d in [finder, here] {
+            try? fm.createDirectory(at: d, withIntermediateDirectories: true)
+            try? fm.createSymbolicLink(atPath: d.appendingPathComponent("own").path, withDestinationPath: "/etc")
+        }
+        func isRight(_ d: URL) -> Bool {
+            func leads(_ name: String) -> String? { try? fm.destinationOfSymbolicLink(atPath: d.appendingPathComponent(name).path) }
+            return leads("own") == "/etc" && leads("packed/in") == "run.sh" && leads("packed/via") == nil
+        }
+        check(leads("via") == "../own/hosts", "a link to something that is not there is made")
+        ArchivePromises.shared.filePromiseProvider(ArchiveDrag.provider(arc, inner: "packed", isDir: true), writePromiseTo: finder.appendingPathComponent("packed")) { _ in }
+        check(isRight(finder), "a folder dragged out of an archive does not lead out through a link that was there")
+        _ = try? arc.extract(innerPaths: ["packed"], dest: scratch.path)
+        Transfer(.copy, [scratch.appendingPathComponent("packed")], into: here).start(window: nil) { _ in
+            check(isRight(here), "a folder pasted out of an archive does not lead out through a link that was there")
+            done()
         }
     }
 

@@ -200,6 +200,8 @@ pub(crate) async fn settle_in_use(paths: Vec<PathBuf>, why: &'static str, skip: 
     let mut force = false;
     loop {
         let held = paths.clone();
+        #[cfg(windows)]
+        let asked = std::time::SystemTime::now();
         // (waited for a few seconds at most: the window must come even when Windows does not name the programs)
         let holdings = cx.background_spawn(async move { lockers::holdings_within(&held, std::time::Duration::from_secs(4)) }).await;
         // every program named for a file or for the folder as a whole can be asked to close
@@ -228,6 +230,9 @@ pub(crate) async fn settle_in_use(paths: Vec<PathBuf>, why: &'static str, skip: 
         if Some(ix) != close_ix {
             return false;
         }
+        // (the question may have stood open for long: a program that ended meanwhile left its number to another one)
+        #[cfg(windows)]
+        let closable: Vec<u32> = closable.into_iter().filter(|&p| !lockers::began_after(p, asked)).collect();
         if force {
             log::info!("in use: force closing {closable:?} for {paths:?}");
             cx.background_spawn(async move {
@@ -465,7 +470,8 @@ fn flatten(dir: &std::path::Path, t: &fileops::Tracker, rec: &mut Flattened) -> 
             _ => (name.clone(), String::new()),
         };
         let mut n = 2;
-        while dest.exists() {
+        // (a link that leads nowhere has its name all the same, and a rename would replace it)
+        while std::fs::symlink_metadata(&dest).is_ok() {
             dest = dir.join(format!("{stem} ({n}){ext}"));
             n += 1;
         }
@@ -494,7 +500,7 @@ pub(crate) fn unflatten(rec: &Flattened) -> anyhow::Result<bool> {
     }
     let mut failed = 0usize;
     for (old, new) in rec.moves.iter().rev() {
-        if old.exists() || !new.exists() {
+        if std::fs::symlink_metadata(old).is_ok() || std::fs::symlink_metadata(new).is_err() {
             failed += 1;
             continue;
         }
@@ -951,11 +957,11 @@ impl FolderView {
                 return;
             }
         }
-        // a copy from a phone still pulling its files (issue 475): the paste waits for it (the Status Center shows that copy going on)
-        // and then goes on by itself
-        if crate::shell_view::device_copy_pending() {
+        // a copy from a phone or an archive still fetching its files (issues 475 and 5138): the paste waits for it (the Status
+        // Center shows that copy going on) and then goes on by itself
+        if crate::archive_view::copy_pending() {
             cx.spawn(async move |this, cx| {
-                while crate::shell_view::device_copy_pending() {
+                while crate::archive_view::copy_pending() {
                     cx.background_executor().timer(std::time::Duration::from_millis(200)).await;
                 }
                 let _ = this.update(cx, |v, cx| v.paste_now(dir, origin, cx));
@@ -2092,13 +2098,16 @@ impl FolderView {
         let items = from_grabbed(self.selection_paths(), self.path_of(grabbed).as_ref());
         // Members of an archive: Windows' own ZIP folder would hand them over as virtual files, which our windows (and many programs)
         // cannot take, so a drop on the sidebar did nothing. Up to a size they are extracted first and dragged as real files, as WinRAR
-        // and 7-Zip do; dropping them anywhere then copies them there.
+        // and 7-Zip do; dropping them anywhere then copies them there. Larger ones are extracted only once they are dropped on one of our
+        // windows (issue 5153).
         if items.iter().any(|p| crate::archive_view::split(p).is_some() && !p.exists()) {
             let bytes: u64 = self.selected.iter().filter_map(|&i| self.entries.get(i as usize)).map(|e| e.size).sum();
             if bytes <= DRAG_EXTRACT_MAX {
                 drag_archive_items_out(items);
-                return;
+            } else {
+                drag_large_archive_items_out(items);
             }
+            return;
         }
         // An FTP server's items: Windows' FTP folder hands them over as virtual files too (and our own windows take none), so up to
         // the same size they are downloaded first and dragged as real files that may only be copied (issue 223).
@@ -2164,8 +2173,8 @@ fn drag_ftp_items_out(items: Vec<(String, bool)>) {
     });
 }
 
-/// The most a drag out of an archive extracts before it starts (the button is held meanwhile); a larger selection is dragged the old
-/// way, through Windows' own ZIP folder.
+/// The most a drag out of an archive extracts before anyone wants the files; of a larger selection, other programs get what Windows'
+/// own folder for the archive hands out ([`drag_large_archive_items_out`]).
 const DRAG_EXTRACT_MAX: u64 = 256 << 20;
 
 /// [`drag_paths_out`] for members of an archive: extracted on a thread of their own first (the window does not wait), then dragged
@@ -2264,6 +2273,24 @@ pub(crate) fn drag_archive_items_out(items: Vec<PathBuf>) {
     });
     rf_win::sta::run_drag(move |owner| {
         if let Err(e) = rf_win::dnd::drag_out_deferred(owner, ui_thread, members, handle, cancel) {
+            log::warn!("drag: {e:#}");
+        }
+    });
+}
+
+/// [`drag_archive_items_out`] for more than [`DRAG_EXTRACT_MAX`]: nothing is extracted before the drop (`rf_win::dnd::drag_out_large`).
+fn drag_large_archive_items_out(items: Vec<PathBuf>) {
+    #[cfg(windows)]
+    let ui_thread = unsafe {
+        let tid = windows::Win32::System::Threading::GetCurrentThreadId();
+        let _ = windows::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture();
+        tid
+    };
+    #[cfg(not(windows))]
+    let ui_thread = 0u32;
+    rf_win::dnd::drag_asked();
+    rf_win::sta::run_drag(move |owner| {
+        if let Err(e) = rf_win::dnd::drag_out_large(owner, ui_thread, items) {
             log::warn!("drag: {e:#}");
         }
     });
@@ -2509,6 +2536,28 @@ mod delete_ask_tests {
 
 #[cfg(test)]
 mod tests {
+    /// A junction inside is moved up as the item it is; what it leads to stays where it is.
+    #[cfg(windows)]
+    #[test]
+    fn flattening_does_not_go_through_a_junction() {
+        let base = std::env::temp_dir().join(format!("rf-flatten-link-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let (dir, away) = (base.join("dir"), base.join("away"));
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        std::fs::create_dir_all(&away).unwrap();
+        std::fs::write(away.join("mine.txt"), b"x").unwrap();
+        std::fs::write(dir.join("sub").join("a.txt"), b"a").unwrap();
+        let link = dir.join("sub").join("link");
+        let made = std::process::Command::new("cmd").args(["/C", "mklink", "/J"]).arg(&link).arg(&away).output().is_ok_and(|o| o.status.success());
+        assert!(made, "mklink /J");
+        let mut rec = super::Flattened::default();
+        assert!(super::flatten(&dir, &rf_win::fileops::Tracker::new(Box::new(|_, _, _| {}), Default::default()), &mut rec).unwrap());
+        assert!(away.join("mine.txt").is_file(), "the file behind the junction stays");
+        assert!(dir.join("a.txt").is_file() && !dir.join("mine.txt").exists());
+        let _ = std::fs::remove_dir(dir.join("link"));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
     use std::path::PathBuf;
 
     #[test]

@@ -227,6 +227,10 @@ pub struct CcView {
 
     // what the live sources last said
     media: Option<MediaSnapshot>,
+    /// The media watcher has spoken since the panel opened (what `media` holds before that is from the last time it was open).
+    media_fresh: bool,
+    /// The media session is gone and its card waits for the next one (see `cc_model::waits_for_media`); ends by taking the card away.
+    media_gone: Option<Task<()>>,
     /// The default input device (the microphone), as the sound card's snapshot is the default output's.
     mic: Option<audio::AudioSnapshot>,
     in_use: InUse,
@@ -286,10 +290,10 @@ pub struct CcView {
     /// The same two for the microphone: its level while dragged, and what the last click on it asked for.
     mic_drag: Option<f32>,
     mic_mute_ask: Option<(bool, Instant)>,
-    /// The mixer: the output devices and the programs that play on them, and the level a slider shows while it is dragged (the list
-    /// is read again only every few seconds): the device's id and the program's name (`None`: the device's own slider).
+    /// The mixer: the output devices and the programs that play on them, and the level of each slider set since the list was last
+    /// read (it is read again only every few seconds): the device's id and the program's name (`None`: the device's own slider).
     mixer: Vec<MixerDevice>,
-    mixer_drag: Option<((String, Option<String>), f32)>,
+    mixer_drag: Vec<((String, Option<String>), f32)>,
     /// The programs' icons in the mixer (the dock's own loading, `icons.rs`), kept while the panel lives.
     icons: RefCell<IconCache>,
     /// The height last given to the window (logical px).
@@ -349,6 +353,8 @@ impl CcView {
             stops: RefCell::new(HashMap::new()),
             mute_ask: None,
             media: None,
+            media_fresh: false,
+            media_gone: None,
             mic: None,
             in_use: InUse::default(),
             dark: false,
@@ -384,7 +390,7 @@ impl CcView {
             mic_drag: None,
             mic_mute_ask: None,
             mixer: Vec::new(),
-            mixer_drag: None,
+            mixer_drag: Vec::new(),
             icons: RefCell::new(IconCache::default()),
             reported: 0.0,
             _subs: subs,
@@ -668,6 +674,7 @@ impl CcView {
         self.popup = None;
         self._watch = None;
         self.live = None;
+        self.media_gone = None;
         self._volume_chime = None;
         self._tasks.clear();
         self.prune_mixer_icons(cx);
@@ -924,6 +931,8 @@ impl CcView {
     /// Starts what runs while the panel is open: the media session, Wi-Fi, Bluetooth, the battery (if there is one), the brightness,
     /// and the 5 s look at the Wi-Fi bars.
     fn start_live(&mut self, cx: &mut Context<Self>) {
+        self.media_fresh = false;
+        self.media_gone = None;
         let (tx, mut rx) = futures::channel::mpsc::unbounded::<Ev>();
         let t_mic = tx.clone();
         let mic = audio::subscribe_input(move |s| {
@@ -1012,18 +1021,39 @@ impl CcView {
         self._tasks = vec![events, poll, seen, tick];
     }
 
+    fn set_media(&mut self, m: MediaSnapshot, cx: &mut Context<Self>) {
+        // the picture GPUI draws is made once per artwork, here (the pixels were decoded and cut down on the media thread)
+        let id = m.session.as_ref().and_then(|s| s.artwork.as_ref()).map(|a| a.id);
+        if id != self.art.as_ref().map(|a| a.0) {
+            let new = id.and_then(|id| m.session.as_ref().and_then(|s| s.artwork.as_deref()).and_then(art_image).map(|i| (id, i)));
+            // (this window is hidden and used again, never closed: every track's artwork stayed in its sprite atlas)
+            let old = std::mem::replace(&mut self.art, new);
+            super::tray_strip::retire(old.map(|(_, i)| i).into_iter().collect(), cx);
+        }
+        self.media = Some(m);
+    }
+
     fn apply(&mut self, ev: Ev, cx: &mut Context<Self>) {
         match ev {
             Ev::Media(m) => {
-                // the picture GPUI draws is made once per artwork, here (the pixels were decoded and cut down on the media thread)
-                let id = m.session.as_ref().and_then(|s| s.artwork.as_ref()).map(|a| a.id);
-                if id != self.art.as_ref().map(|a| a.0) {
-                    let new = id.and_then(|id| m.session.as_ref().and_then(|s| s.artwork.as_deref()).and_then(art_image).map(|i| (id, i)));
-                    // (this window is hidden and used again, never closed: every track's artwork stayed in its sprite atlas)
-                    let old = std::mem::replace(&mut self.art, new);
-                    super::tray_strip::retire(old.map(|(_, i)| i).into_iter().collect(), cx);
+                let had = self.media_fresh && self.media.as_ref().is_some_and(|m| m.session.is_some());
+                self.media_fresh = true;
+                if cc_model::waits_for_media(had, &m) {
+                    if self.media_gone.is_none() {
+                        self.media_gone = Some(cx.spawn(async move |this, cx| {
+                            cx.background_executor().timer(cc_model::MEDIA_WAIT).await;
+                            let _ = this.update(cx, |me, cx| {
+                                me.set_media(m, cx);
+                                me.drop_orphan_detail(cx);
+                                me.refit(cx);
+                                cx.notify();
+                            });
+                        }));
+                    }
+                    return;
                 }
-                self.media = Some(m);
+                self.media_gone = None;
+                self.set_media(m, cx);
             }
             Ev::Mic(m) => {
                 if self.drag != Some(SL_MIC) {
@@ -1034,7 +1064,7 @@ impl CcView {
             Ev::Mixer(mixer) => {
                 // (a level being dragged is not taken back by an older reading)
                 if !self.drag.is_some_and(|d| d >= SL_APP) {
-                    self.mixer_drag = None;
+                    self.mixer_drag.clear();
                     self.mixer = mixer;
                     let over = self.icons.borrow().len() > MIXER_ICON_LIMIT;
                     if over {
@@ -1309,7 +1339,7 @@ impl CcView {
                     Some(n) => appvolume::set_mixer_level(&device, n, level),
                     None => appvolume::set_device_level(&device, level),
                 }
-                self.mixer_drag = Some(((device, name), level));
+                cc_model::mixer_set(&mut self.mixer_drag, (device, name), level);
             }
             SL_MIC => {
                 let steps = self.mic.as_ref().map_or(0, |a| a.steps);
@@ -1644,7 +1674,7 @@ impl CcView {
         }
         let key = (dev.id.as_str(), app.map(|a| a.name.as_str()));
         let read = app.map_or(dev.level.volume, |a| a.level.volume);
-        self.mixer_drag.as_ref().filter(|((d, n), _)| (d.as_str(), n.as_deref()) == key).map_or(read, |(_, v)| *v)
+        self.mixer_drag.iter().find(|((d, n), _)| (d.as_str(), n.as_deref()) == key).map_or(read, |(_, v)| *v)
     }
 
     /// Whether a slider of the mixer is muted (its symbol says so): the default output's as the sound card knows it.
@@ -1654,7 +1684,7 @@ impl CcView {
         }
         // (a level above nothing that was just dragged to took the mute off: `appvolume::set_mixer_level`)
         let key = (dev.id.as_str(), app.map(|a| a.name.as_str()));
-        let raised = self.mixer_drag.as_ref().is_some_and(|((d, n), v)| (d.as_str(), n.as_deref()) == key && *v > 0.0);
+        let raised = self.mixer_drag.iter().any(|((d, n), v)| (d.as_str(), n.as_deref()) == key && *v > 0.0);
         !raised && app.map_or(dev.level.muted, |a| a.level.muted)
     }
 
@@ -2158,7 +2188,7 @@ impl CcView {
                         .border_color(mark)
                         .bg(look.pal.hover_fill().hsla())
                         .text_sm()
-                        .child(crate::text_menu::input(input).appearance(false).font_family(rf_ui::theme::system_font(cx))),
+                        .child(crate::text_menu::input(input).appearance(false).font_family(super::host::dock_input_font(cx))),
                 )
                 .child(self.round_button("cc-wifi-join", L::ArrowRight, 26.0, true, look, (Some(&stop), Some(tip))).on_click(cx.listener(|this, _, window, cx| this.submit_wifi_password(window, cx))))
                 .into_any_element(),
@@ -2459,7 +2489,7 @@ impl Render for CcView {
         let words = Words::current();
         // The island's glass is growing into this panel (the setting "Paneller adalardan büyüyerek açılsın"): the motion decides what is
         // seen (the glass's shape, the content's opacity) and the panel's own 120 ms easing stays out of it (`grow_host.rs`).
-        let grown = super::grow_host::view_frame(PanelId::CONTROL_CENTRE, cx);
+        let grown = super::grow_host::view_frame(PanelId::CONTROL_CENTRE, window, cx);
         let panel_width = grown.map_or(f32::from(window.viewport_size().width), |frame| frame.area[2]).max(0.0);
         let fill = glass_watch::dock_panel_fill(dark, grown.map_or_else(|| self.popup.as_ref().is_none_or(|g| g.fallback()), |g| g.plain));
         let frame = match (self.anim, grown) {
@@ -2491,10 +2521,12 @@ impl Render for CcView {
         for s in layout.after {
             body = body.children(self.section(s, panel_width, &look, words, cx));
         }
+        let font = super::host::dock_font(cx);
         div()
             .id("control-centre")
             .relative()
             .size_full()
+            .when_some(font, |d, f| d.font_family(f))
             // (an ordinary panel paints its fill over its whole window; a growing one over the glass's rectangle of the moment)
             .when(grown.is_none(), |d| d.bg(fill))
             .children(grown.map(|g| super::grow_view::wash(&g, fill)))

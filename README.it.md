@@ -446,7 +446,7 @@ se qualcosa va storto, e la disinstallazione rimette tutto com'era.
   per gli angoli arrotondati.
 - **Stile del Dock** (Impostazioni › Dock): isole separate o una sola barra, e le app possono stare subito accanto a
   Start e ricerca.
-- **HyperIsland** (Impostazioni › Dock › HyperIsland, disattivata per impostazione predefinita): l'isola centrale si allunga verso l'alto per
+- **HyperIsland** (Impostazioni › Dock › HyperIsland, disattivata per impostazione predefinita): una capsula compare sopra l'isola centrale per
   mostrare ciò che è appena cambiato: il volume, la luminosità, il brano appena iniziato (con una barra di avanzamento), delle
   cuffie, il caricabatterie, la lingua della tastiera, un'unità USB che si può rimuovere in sicurezza, e copie,
   spostamenti e download lunghi con il loro avanzamento.

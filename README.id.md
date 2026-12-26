@@ -446,7 +446,7 @@ Explorer jika ada yang salah, dan mencopot pemasangan mengembalikan semuanya.
   sudut membulat.
 - **Gaya Dock** (Pengaturan › Dock): pulau terpisah atau satu bilah, dan aplikasi bisa diletakkan tepat di samping
   Start dan pencarian.
-- **HyperIsland** (Pengaturan › Dock › HyperIsland, mati secara bawaan): pulau tengah membesar ke atas untuk
+- **HyperIsland** (Pengaturan › Dock › HyperIsland, mati secara bawaan): sebuah kapsul muncul di atas pulau tengah untuk
   menampilkan apa yang baru berubah: volume, kecerahan, lagu yang baru diputar (dengan bilah posisi),
   headset, pengisi daya, bahasa keyboard, drive USB yang aman dilepas, serta penyalinan, pemindahan,
   dan unduhan yang lama beserta kemajuannya.

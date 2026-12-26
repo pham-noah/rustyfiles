@@ -566,9 +566,22 @@ fn read_record(input: impl std::io::Read) -> std::io::Result<Option<InfoRecord>>
     Ok(if bytes.len() as u64 > RECORD_MAX { None } else { parse_info_record(&bytes) })
 }
 
+/// Where the last read of the bin stands, for the log: a page that said "Loading..." for good left nothing to go by (issue 4962).
+static READING: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+
+fn reading(what: String) {
+    *READING.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = what;
+}
+
+/// What the last read of the bin is, or was, looking at; empty when none has started.
+pub fn reading_now() -> String {
+    READING.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
+}
+
 /// One-shot reads include removable disks (issue 622). Network drives may be offline. The second
 /// result says whether all local folders could be checked, so a failed check cannot mean "empty".
 fn user_dirs() -> anyhow::Result<(Vec<PathBuf>, bool)> {
+    reading("the drives".into());
     let sid = crate::dock::startuser::current_sid().ok_or_else(|| anyhow::anyhow!("missing user SID"))?;
     let mask = unsafe { GetLogicalDrives() };
     anyhow::ensure!(mask != 0, std::io::Error::last_os_error());
@@ -587,11 +600,12 @@ fn user_dirs() -> anyhow::Result<(Vec<PathBuf>, bool)> {
     let dirs: Vec<PathBuf> = letters
         .iter()
         .map(|&l| {
+            reading(format!("the volume {l}:"));
             let fs = crate::drives::label_and_fs_of(Path::new(&format!("{l}:\\"))).map(|(_, fs)| fs).unwrap_or_default();
             bin_dir_for(l, &sid, &fs)
         })
         .collect();
-    let dirs = dirs.into_iter().filter(|d| match d.try_exists() {
+    let dirs = dirs.into_iter().inspect(|d| reading(d.display().to_string())).filter(|d| match d.try_exists() {
         Ok(exists) => exists,
         // Empty card readers can have a drive letter but no mounted medium.
         Err(e) if e.raw_os_error() == Some(windows::Win32::Foundation::ERROR_NOT_READY.0 as i32) => false,
@@ -702,6 +716,7 @@ pub fn load_records(batch: usize, cancel: &dyn Fn() -> bool, on_batch: &mut dyn 
     let (dirs, complete) = user_dirs()?;
     if dirs.is_empty() && !complete {
         // If storage is unavailable, try the shell on the caller's background thread (issue 2113).
+        reading("Windows' own listing".into());
         let items = list()?;
         for chunk in items.chunks(batch.max(1)) {
             if cancel() { break; }
@@ -709,6 +724,7 @@ pub fn load_records(batch: usize, cancel: &dyn Fn() -> bool, on_batch: &mut dyn 
         }
         return Ok(Listing::default());
     }
+    reading(format!("the records of {}", dirs.iter().map(|d| d.display().to_string()).collect::<Vec<_>>().join(", ")));
     let mut result = list_records(&dirs, batch, cancel, on_batch);
     result.errors += usize::from(!complete);
     Ok(result)

@@ -103,6 +103,20 @@ mod pin_label_tests {
         assert!(super::pin_names_after(&names, &at(r"C:\other"), None).is_none(), "nothing to save");
     }
 
+    #[test]
+    fn a_localized_pin_can_be_renamed_to_its_folder_name() {
+        // On Polish Windows, Downloads shows as "Pobrane" while its folder name on disk is "Downloads" (issue 6140).
+        // Typing "Downloads" must be kept as a custom name instead of being cleared against the on-disk name.
+        let at = |p: &str| std::path::PathBuf::from(p);
+        let path = at(r"C:\Users\u\Downloads");
+        let kept = super::typed_pin_name("Downloads", "Pobrane");
+        let names = super::with_pin_name(&[], &path, kept);
+        assert_eq!(names, [(path.clone(), "Downloads".to_string())]);
+        // Typing the shown localized name again clears the custom name so it keeps following Windows' label.
+        assert_eq!(super::typed_pin_name("  Pobrane  ", "Pobrane"), "");
+        assert!(super::with_pin_name(&names, &path, super::typed_pin_name("Pobrane", "Pobrane")).is_empty());
+    }
+
     /// The sidebar's user folders section lists them in the alphabetical order of their names, as "This PC" did (accents aside).
     #[test]
     fn user_folders_are_in_the_order_of_their_names() {
@@ -436,6 +450,80 @@ pub fn note_arrivals(items: &[PathBuf]) {
     });
     if let (Some(t), Some(p)) = (text, arrivals_file()) {
         let _ = std::fs::write(p, t);
+    }
+}
+
+/// The downloads and noted arrivals at or under `sources`, each with the time Home's recent list gives it: what a move of them has to
+/// carry along (asked before the move, while they are still there).
+pub fn arrivals_under(sources: &[PathBuf]) -> Vec<(PathBuf, i64)> {
+    let since = ms_of(std::time::SystemTime::now()) - ARRIVAL_DAYS * 86_400_000;
+    let mut known: Vec<(PathBuf, i64)> = with_arrivals(|l| l.iter().filter(|(_, at)| *at >= since).cloned().collect());
+    // (Downloads is read only when something leaves it)
+    if let Some(dir) = rf_win::known::KnownFolder::Downloads.path()
+        && recent_probe_allowed(&dir)
+        && sources.iter().any(|s| s.starts_with(&dir))
+    {
+        known.extend(arrived_in(&dir, since).into_iter().map(|r| (r.target, r.used_ms)));
+    }
+    known.retain(|(p, _)| sources.iter().any(|s| p.starts_with(s)));
+    known
+}
+
+/// Home's recent list follows a move: what was in it (`recent`, from [`arrivals_under`]) is noted where it went (`moves`, from and to).
+pub fn follow_moves(recent: &[(PathBuf, i64)], moves: &[(PathBuf, PathBuf)]) {
+    if recent.is_empty() || moves.is_empty() {
+        return;
+    }
+    let text = with_arrivals(|list| {
+        moved_arrivals(list, recent, moves);
+        serde_json::to_string(list).ok()
+    });
+    if let (Some(t), Some(p)) = (text, arrivals_file()) {
+        let _ = std::fs::write(p, t);
+    }
+}
+
+/// [`follow_moves`] on the list itself. An item keeps its time: moving a download of last week does not make it the newest. Pure.
+fn moved_arrivals(list: &mut Vec<(PathBuf, i64)>, recent: &[(PathBuf, i64)], moves: &[(PathBuf, PathBuf)]) {
+    for (from, to) in moves {
+        // (in both lists, a download copied from elsewhere: the newest time, as the recent list shows it)
+        let Some(at) = recent.iter().filter(|(p, _)| p == from).map(|(_, at)| *at).max() else { continue };
+        list.retain(|(p, _)| p != from && p != to);
+        list.push((to.clone(), at));
+    }
+    list.sort_by(|a, b| b.1.cmp(&a.1));
+    list.truncate(ARRIVALS_KEPT);
+}
+
+#[cfg(test)]
+mod moved_arrivals_tests {
+    use std::path::PathBuf;
+
+    fn p(s: &str) -> PathBuf {
+        PathBuf::from(s)
+    }
+
+    #[test]
+    fn a_moved_download_is_noted_at_its_new_place_with_its_own_time() {
+        let mut list = vec![(p("C:/pics/newer.png"), 30)];
+        super::moved_arrivals(&mut list, &[(p("C:/dl/a.pdf"), 10)], &[(p("C:/dl/a.pdf"), p("C:/work/a.pdf"))]);
+        assert_eq!(list, [(p("C:/pics/newer.png"), 30), (p("C:/work/a.pdf"), 10)]);
+    }
+
+    #[test]
+    fn moved_on_again_it_is_listed_once() {
+        let mut list = vec![(p("C:/work/a.pdf"), 10)];
+        let recent = list.clone();
+        super::moved_arrivals(&mut list, &recent, &[(p("C:/work/a.pdf"), p("C:/done/a.pdf"))]);
+        assert_eq!(list, [(p("C:/done/a.pdf"), 10)]);
+    }
+
+    #[test]
+    fn an_old_file_moved_along_with_a_download_is_not_noted() {
+        let mut list = Vec::new();
+        let moves = [(p("C:/dl/a.pdf"), p("C:/work/a.pdf")), (p("C:/dl/old.pdf"), p("C:/work/old.pdf"))];
+        super::moved_arrivals(&mut list, &[(p("C:/dl/a.pdf"), 10)], &moves);
+        assert_eq!(list, [(p("C:/work/a.pdf"), 10)]);
     }
 }
 
@@ -812,7 +900,10 @@ impl Places {
         cx.spawn(async move |this, cx| {
             let mut mask = rf_win::drives::drive_mask();
             loop {
-                cx.background_executor().timer(std::time::Duration::from_secs(3)).await;
+                // (every second while the user looks at a window of ours: at every three, a USB stick came and went up to 3 s late,
+                // Discord, 2026-12-26; the look itself is one cheap call)
+                let wait = if rf_win::window::app_in_front() { 1 } else { 3 };
+                cx.background_executor().timer(std::time::Duration::from_secs(wait)).await;
                 // (the window's sidebar is gone: stop. The loop looked only when the mask changed, so every closed window left a
                 // wake-up every 3 s behind for the rest of the run, found in Codex's audit of 2026-12-21)
                 if this.upgrade().is_none() {
@@ -1050,6 +1141,12 @@ impl Places {
         let work = cx.background_spawn(async move {
             let t = std::time::Instant::now();
             let known = rf_win::known_folders();
+            // (a user folder moved in Windows takes its pin along: once the pins had been changed they were plain paths, and
+            // Downloads stayed pinned at C:\Users\name\Downloads, issue 6235)
+            let moved = match &user_pins {
+                Some(pins) => moved_known(pins, &known, &rf_win::known::default_places(), |p| p.is_dir()),
+                None => Vec::new(),
+            };
             // (SHGetKnownFolderPath: a folder moved to another drive or into a sync folder is found where it is now)
             let user_folders: Vec<(KnownFolder, Pinned)> =
                 known.iter().map(|(k, path)| (*k, Pinned { title: k.title().to_string(), path: path.clone(), icon: known_icon(*k), shell_icon: None })).collect();
@@ -1083,7 +1180,7 @@ impl Places {
             let libraries = if want_libraries { rf_win::libraries::list() } else { Vec::new() };
             let network = rf_win::network::network_shortcuts();
             log::debug!("places: pins, drives, libraries and network read in {} ms", t.elapsed().as_millis());
-            (pinned, user_folders, drives, libraries, network)
+            (pinned, user_folders, drives, libraries, network, moved)
         });
         let began = std::time::Instant::now();
         // The first reading of the recent items waits (see `first_recent`): only Home and the jump list show them, and reading them
@@ -1109,7 +1206,16 @@ impl Places {
             r
         });
         self._task = Some(cx.spawn(async move |this, cx| {
-            let (pinned, user_folders, mut drives, libraries, network) = work.await;
+            let (pinned, user_folders, mut drives, libraries, network, moved) = work.await;
+            // (the pins change, and the watch on them reads the places again)
+            if !moved.is_empty() {
+                let _ = cx.update(|cx| {
+                    for (from, to) in moved {
+                        log::info!("places: a user folder was moved in Windows; its pin follows");
+                        pins_follow(cx, &from, Some(&to));
+                    }
+                });
+            }
             // the names of the pinned folders and of the folders above them (the breadcrumb of a click on a pin), read off the UI
             // thread and not in the piece the sidebar waits for
             let pin_paths: Vec<PathBuf> = pinned.iter().chain(user_folders.iter().map(|(_, f)| f)).flat_map(|p| crate::nav_touch::label_paths(&p.path)).collect();
@@ -1246,6 +1352,14 @@ pub fn pins_after(pins: &[std::path::PathBuf], from: &std::path::Path, to: Optio
     )
 }
 
+/// The custom name to save for a pin: typing its shown default name again (or blank) clears it so it goes on following the folder.
+/// Compared against the shown default (`default_name`), not the on-disk folder name, so a localized system folder like "Pobrane"
+/// can be renamed to "Downloads" (issue 6140).
+pub fn typed_pin_name<'a>(typed: &'a str, default_name: &str) -> &'a str {
+    let trimmed = typed.trim();
+    if trimmed == default_name { "" } else { trimmed }
+}
+
 /// The names given to pins (`Settings::pinned_names`) with `path`'s now `name`: an empty one gives the folder's own name back.
 pub fn with_pin_name(names: &[(PathBuf, String)], path: &std::path::Path, name: &str) -> Vec<(PathBuf, String)> {
     let mut next: Vec<_> = names.iter().filter(|(p, _)| p != path).cloned().collect();
@@ -1291,6 +1405,26 @@ fn path_attrs(path: &std::path::Path) -> u32 {
 #[cfg(not(windows))]
 fn path_attrs(_path: &std::path::Path) -> u32 {
     0
+}
+
+/// The pins that stand at a user folder's own first place while Windows has that folder elsewhere now, each with its new place
+/// (issue 6235). Only where the old folder is gone: one that is still there may be pinned on purpose. Nor where the new place is
+/// pinned already.
+fn moved_known<K: PartialEq>(
+    pins: &[PathBuf],
+    now: &[(K, PathBuf)],
+    first: &[(K, PathBuf)],
+    there: impl Fn(&std::path::Path) -> bool,
+) -> Vec<(PathBuf, PathBuf)> {
+    let same = |a: &std::path::Path, b: &std::path::Path| a.as_os_str().eq_ignore_ascii_case(b.as_os_str());
+    first
+        .iter()
+        .filter_map(|(k, old)| {
+            let new = &now.iter().find(|(n, _)| n == k)?.1;
+            let pin = pins.iter().find(|p| same(p, old))?;
+            (!same(old, new) && !pins.iter().any(|p| same(p, new)) && !there(old) && there(new)).then(|| (pin.clone(), new.clone()))
+        })
+        .collect()
 }
 
 /// Applies [`pins_after`] to the user's own pin list (the default pins, when the user never changed them, are the known folders and
@@ -1472,6 +1606,24 @@ mod recent_merge_tests {
 
 #[cfg(test)]
 mod pins_follow_tests {
+    /// Issue 6235: Downloads moved to another drive in Windows takes its pin along; a folder still at the old place keeps it.
+    #[test]
+    fn a_pin_follows_a_user_folder_moved_in_windows() {
+        use std::path::{Path, PathBuf};
+        let p = PathBuf::from;
+        let first = [("dl", p(r"C:\Users\a\Downloads")), ("doc", p(r"C:\Users\a\Documents"))];
+        let now = [("dl", p(r"D:\Downloads")), ("doc", p(r"C:\Users\a\Documents"))];
+        let pins = [p(r"C:\Users\a\downloads"), p(r"C:\Users\a\Documents"), p(r"E:\Work")];
+        let gone = |d: &Path| !d.starts_with(r"C:\Users\a\Downloads");
+        assert_eq!(super::moved_known(&pins, &now, &first, gone), vec![(pins[0].clone(), p(r"D:\Downloads"))]);
+        // the old folder is still there, or the new place cannot be reached: left alone
+        assert!(super::moved_known(&pins, &now, &first, |_| true).is_empty());
+        assert!(super::moved_known(&pins, &now, &first, |_| false).is_empty());
+        // the new place is pinned already
+        let both = [pins[0].clone(), p(r"D:\Downloads")];
+        assert!(super::moved_known(&both, &now, &first, gone).is_empty());
+    }
+
     use super::pins_after;
     use std::path::{Path, PathBuf};
 

@@ -377,10 +377,12 @@ impl Render for HyperView {
             }
         };
         self.release_replaced(cx);
+        let font = super::super::host::dock_font(cx);
         div()
             .id("hyperisland")
             .relative()
             .size_full()
+            .when_some(font, |d, f| d.font_family(f))
             .child(div().absolute().left(px(cap[0])).top(px(cap[1])).w(px(cap[2])).h(px(cap[3])).rounded(px(radius)).bg(capsule_background(fill, ink.capsule, super::super::look::plain() || super::super::look::popup_no_glass())))
             .text_size(px(13.))
             .text_color(ink.text)

@@ -95,6 +95,14 @@ fn open_window_for(key: &[String], locked: Lock, cx: &mut App) -> Option<AnyWind
     found
 }
 
+/// Whether any Properties window is open (e.g. opened via `org.freedesktop.FileManager1.ShowItemProperties`
+/// in a `--no-window` D-Bus-activated process, #5412).
+#[cfg(target_os = "linux")]
+pub(crate) fn window_open(cx: &App) -> bool {
+    let open = cx.windows();
+    OPEN.with(|o| o.borrow().iter().any(|(_, _, h)| open.iter().any(|w| w.window_id() == h.window_id())))
+}
+
 /// Opens a Properties window for `paths`, on the display of the window in front. One window per item (or per set of items): asked
 /// again for what a window already shows, that window comes to the front instead of a second one opening over it (issue 337:
 /// every click on Properties opened another window, and the earlier ones lay behind the main window).
@@ -409,6 +417,7 @@ struct Loaded {
     compat: Compat,
     compat_all_users: Compat,
     folder_icon: Option<(String, i32)>,
+    folder_tags: Vec<String>,
     /// Title, tags and the like, when the file's type lets them be written.
     desc: Option<rf_win::props::Editable>,
 }
@@ -419,6 +428,13 @@ struct LinkInputs {
     args: Entity<InputState>,
     dir: Entity<InputState>,
     comment: Entity<InputState>,
+}
+
+#[derive(Clone, Copy)]
+enum IconTarget {
+    Folder,
+    Link,
+    WebLink,
 }
 
 pub struct PropsView {
@@ -455,6 +471,8 @@ pub struct PropsView {
     link_inputs: Option<LinkInputs>,
     web_shortcut: Option<Result<rf_win::internet_shortcut::InternetShortcut, String>>,
     url_input: Option<Entity<InputState>>,
+    web_icon: Option<(String, i32)>,
+    web_icon_loaded: Option<(String, i32)>,
     /// The Shortcut tab's "Shortcut key" field (see hotkey_field.rs).
     hotkey: crate::hotkey_field::HotkeyState,
     /// The Details tab's writable fields as loaded, and their text boxes (title, subject, tags,
@@ -470,6 +488,8 @@ pub struct PropsView {
     compat_all_users: Compat,
     folder_icon: Option<(String, i32)>,
     folder_icon_loaded: Option<(String, i32)>,
+    folder_tags_input: Option<Entity<InputState>>,
+    folder_tags_loaded: String,
     hash: Option<Entity<crate::hash_panel::HashPanel>>,
     error: Option<SharedString>,
     busy: bool,
@@ -584,6 +604,8 @@ impl PropsView {
             link_inputs: None,
             web_shortcut: None,
             url_input: None,
+            web_icon: None,
+            web_icon_loaded: None,
             hotkey: crate::hotkey_field::HotkeyState::new(window, cx),
             desc_loaded: None,
             desc_inputs: None,
@@ -595,6 +617,8 @@ impl PropsView {
             compat_all_users: Compat::default(),
             folder_icon: None,
             folder_icon_loaded: None,
+            folder_tags_input: None,
+            folder_tags_loaded: String::new(),
             hash: None,
             error: None,
             busy: false,
@@ -645,6 +669,15 @@ impl PropsView {
                             i
                         })
                     };
+                    if l.info.as_ref().is_some_and(|r| r.as_ref().is_ok_and(|i| i.is_dir)) && v.drive.is_none() {
+                        let joined = l.folder_tags.join("; ");
+                        v.folder_tags_loaded = joined.clone();
+                        v.folder_tags_input = Some(cx.new(|cx| {
+                            let mut i = InputState::new(window, cx).placeholder(t!("Etiket1; Etiket2"));
+                            i.set_value(joined, window, cx);
+                            i
+                        }));
+                    }
                     if let Some(d) = l.desc {
                         v.desc_inputs = Some([&d.title, &d.subject, &d.tags, &d.comment, &d.authors].map(|s| mk_input(s, window, cx)));
                         v.desc_loaded = Some(d);
@@ -664,6 +697,8 @@ impl PropsView {
                             let input = mk_input(&shortcut.url, window, cx);
                             cx.observe(&input, |_, _, cx| cx.notify()).detach();
                             v.url_input = Some(input);
+                            v.web_icon = shortcut.icon.clone();
+                            v.web_icon_loaded = shortcut.icon.clone();
                         }
                         v.web_shortcut = Some(result);
                     }
@@ -879,6 +914,12 @@ impl PropsView {
         Some(rf_win::props::Editable { title: get(0), subject: get(1), tags: get(2), comment: get(3), authors: get(4) })
     }
 
+    /// The folder's Windows tags as typed, when different from what was loaded (issue 6059).
+    fn folder_tags_now(&self, cx: &App) -> Option<String> {
+        let v = self.folder_tags_input.as_ref()?.read(cx).value().trim().to_string();
+        (v != self.folder_tags_loaded).then_some(v)
+    }
+
     /// The drive's label as typed, when it differs from the one it has.
     fn label_now(&self, cx: &App) -> Option<String> {
         let v = self.label_input.as_ref()?.read(cx).value().trim().to_string();
@@ -902,7 +943,9 @@ impl PropsView {
             || (self.blocked && self.unblock)
             || self.link_now(cx) != self.link_loaded
             || self.url_now(cx).is_some()
+            || self.web_icon != self.web_icon_loaded
             || self.folder_icon != self.folder_icon_loaded
+            || self.folder_tags_now(cx).is_some()
             || self.desc_now(cx) != self.desc_loaded
             || self.label_now(cx).is_some()
     }
@@ -954,13 +997,19 @@ impl PropsView {
         let paths = self.paths.clone();
         let unblock = self.blocked && self.unblock;
         let link = self.link_now(cx).filter(|d| Some(d) != self.link_loaded.as_ref());
-        let web_shortcut = match (&self.web_shortcut, self.url_now(cx)) {
-            (Some(Ok(shortcut)), Some(url)) => Some((shortcut.clone(), url)),
+        let web_icon_changed = self.web_icon != self.web_icon_loaded;
+        let web_shortcut = match (&self.web_shortcut, self.url_now(cx), web_icon_changed) {
+            (Some(Ok(shortcut)), Some(url), _) => Some((shortcut.clone(), url, self.web_icon.clone())),
+            (Some(Ok(shortcut)), None, true) => Some((shortcut.clone(), shortcut.url.clone(), self.web_icon.clone())),
             _ => None,
         };
         let compat = (self.compat != self.compat_loaded).then(|| (self.compat_exe.clone(), self.compat.clone()));
         let icon = (self.folder_icon != self.folder_icon_loaded).then(|| self.folder_icon.clone());
-        let icon_changed = icon.is_some();
+        let folder_tags_edit = self.folder_tags_now(cx).map(|raw| {
+            let parsed: Vec<String> = raw.split(';').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
+            (raw, parsed)
+        });
+        let icon_changed = icon.is_some() || web_icon_changed;
         let desc = match (self.desc_loaded.clone(), self.desc_now(cx)) {
             (Some(was), Some(now)) if was != now => Some((was, now)),
             _ => None,
@@ -1017,8 +1066,11 @@ impl PropsView {
                 }
             }
             let mut saved_web = None;
-            if let Some((shortcut, url)) = &web_shortcut {
-                saved_web = Some(rf_win::internet_shortcut::save(&paths[0], shortcut, url).map_err(|e| named(&paths[0], &e))?);
+            if let Some((shortcut, url, web_icon)) = &web_shortcut {
+                saved_web = Some(
+                    rf_win::internet_shortcut::save(&paths[0], shortcut, url, web_icon.as_ref().map(|(f, i)| (f.as_str(), *i)))
+                        .map_err(|e| named(&paths[0], &e))?,
+                );
             }
             if let Some(d) = &link {
                 if let Err(e) = rf_win::shortcut::save(&paths[0], d) {
@@ -1052,6 +1104,10 @@ impl PropsView {
                 // the list and the tree show the new icon, not the one they kept (issues 65 and 349)
                 crate::image_cache::folder_icon_changed(&paths[0]);
             }
+            let tags_changed = folder_tags_edit.is_some();
+            if let Some((_, tags)) = &folder_tags_edit {
+                rf_win::folder_custom::set_folder_tags(&paths[0], tags).map_err(|e| named(&paths[0], &format!("{e:#}")))?;
+            }
             let mut renamed = None;
             if let Some(n) = new_name {
                 let from = paths[0].clone();
@@ -1063,15 +1119,19 @@ impl PropsView {
                 renamed = Some((from, to.clone()));
                 paths[0] = to;
             }
-            Ok::<_, String>((paths, renamed, saved_web))
+            Ok::<_, String>((paths, renamed, saved_web, tags_changed))
         });
         cx.spawn_in(window, async move |this, cx| {
             let r = task.await;
             let _ = this.update_in(cx, |v, window, cx| {
                 v.busy = false;
                 match r {
-                    Ok((paths, renamed, saved_web)) => {
-                        if let Some(shortcut) = saved_web { v.web_shortcut = Some(Ok(shortcut)); }
+                    Ok((paths, renamed, saved_web, tags_changed)) => {
+                        if let Some(shortcut) = saved_web {
+                            v.web_icon = shortcut.icon.clone();
+                            v.web_icon_loaded = shortcut.icon.clone();
+                            v.web_shortcut = Some(Ok(shortcut));
+                        }
                         if let Some((from, to)) = renamed {
                             crate::undo::push(crate::undo::UndoOp::Renamed { from, to });
                         }
@@ -1090,6 +1150,12 @@ impl PropsView {
                         v.link = v.link_loaded.clone();
                         v.compat_loaded = v.compat.clone();
                         v.folder_icon_loaded = v.folder_icon.clone();
+                        if let Some(raw) = v.folder_tags_now(cx) {
+                            v.folder_tags_loaded = raw;
+                        }
+                        if tags_changed {
+                            cx.refresh_windows();
+                        }
                         if v.desc_inputs.is_some() {
                             v.desc_loaded = v.desc_now(cx);
                         }
@@ -1142,7 +1208,37 @@ impl PropsView {
         }
     }
 
+    /// Linux has no chooser of its own to hand this to (the portal's needs a window of the desktop's toolkit to sit on): the programs
+    /// for the type are a menu, the way "Open with" lists them, and the one picked becomes the type's default.
+    #[cfg(target_os = "linux")]
+    fn change_app(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        use crate::fluent_menu::{self, Item, Menu, MenuIcon};
+        let Some(ext) = self.single().and_then(|p| p.extension()).and_then(|e| e.to_str()).map(str::to_owned) else { return };
+        let at = window.mouse_position();
+        let task = cx.background_spawn({
+            let ext = ext.clone();
+            async move { (rf_win::openwith::handlers(&ext), rf_win::openwith::other_apps(&ext)) }
+        });
+        let view = cx.entity().downgrade();
+        cx.spawn_in(window, async move |_, cx| {
+            let (apps, others) = task.await;
+            let _ = cx.update(|window, cx| {
+                // (the first program offered is the one in use now: it is checked)
+                let mut items: Vec<Item> = apps.iter().enumerate().map(|(i, app)| default_app_row(app, i == 0, &ext, view.clone(), cx)).collect();
+                if !others.is_empty() {
+                    let rows: Vec<Item> = others.iter().map(|app| default_app_row(app, false, &ext, view.clone(), cx)).collect();
+                    items.push(Item::sub(t!("Başka bir uygulama seç"), MenuIcon::Lucide(L::LayoutGrid), rows));
+                }
+                if !items.is_empty() {
+                    fluent_menu::show(Menu { quick: Vec::new(), items }, at, window, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
     /// Windows' "Open with" chooser for the type; the new default shows when it closes.
+    #[cfg(not(target_os = "linux"))]
     fn change_app(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(p) = self.single().map(Path::to_path_buf) else { return };
         let owner = Self::hwnd(window);
@@ -1167,8 +1263,8 @@ impl PropsView {
         .detach();
     }
 
-    /// Windows' "Change Icon" dialog; `apply` takes the choice to the shortcut or the folder.
-    fn pick_icon(&mut self, start: (String, i32), for_link: bool, window: &mut Window, cx: &mut Context<Self>) {
+    /// Windows' "Change Icon" dialog; `apply` takes the choice to the shortcut, web shortcut or folder.
+    fn pick_icon(&mut self, start: (String, i32), target: IconTarget, window: &mut Window, cx: &mut Context<Self>) {
         let owner = Self::hwnd(window);
         let (tx, rx) = futures::channel::oneshot::channel();
         rf_win::sta::run(move |_| {
@@ -1181,13 +1277,15 @@ impl PropsView {
         cx.spawn(async move |this, cx| {
             if let Ok(Some((file, index))) = rx.await {
                 let _ = this.update(cx, |v, cx| {
-                    if for_link {
-                        if let Some(d) = &mut v.link {
-                            d.icon = file;
-                            d.icon_index = index;
+                    match target {
+                        IconTarget::Link => {
+                            if let Some(d) = &mut v.link {
+                                d.icon = file;
+                                d.icon_index = index;
+                            }
                         }
-                    } else {
-                        v.folder_icon = Some((file, index));
+                        IconTarget::WebLink => v.web_icon = Some((file, index)),
+                        IconTarget::Folder => v.folder_icon = Some((file, index)),
                     }
                     cx.notify();
                 });
@@ -1508,13 +1606,37 @@ impl PropsView {
         out
     }
 
-    fn render_web_shortcut(&self, p: &Palette) -> Vec<AnyElement> {
+    fn render_web_shortcut(&self, p: &Palette, cx: &mut Context<Self>) -> Vec<AnyElement> {
         match (&self.web_shortcut, &self.url_input) {
-            (Some(Ok(_)), Some(input)) => vec![card(p, vec![
-                h_flex().w_full().gap_3().items_center().py(px(4.)).text_sm()
-                    .child(div().w(px(130.)).flex_shrink_0().text_color(p.text_secondary).child("URL"))
-                    .child(text_field(p, input)).into_any_element()
-            ])],
+            (Some(Ok(_)), Some(input)) => {
+                let current = match &self.web_icon {
+                    Some((f, i)) => format!("{}, {i}", file_name(Path::new(f))),
+                    None => t!("Varsayılan").to_string(),
+                };
+                let start = self.web_icon.clone().unwrap_or_else(|| (r"%SystemRoot%\System32\shell32.dll".to_string(), 13));
+                let custom = self.web_icon.is_some();
+                vec![
+                    card(p, vec![
+                        h_flex().w_full().gap_3().items_center().py(px(4.)).text_sm()
+                            .child(div().w(px(130.)).flex_shrink_0().text_color(p.text_secondary).child("URL"))
+                            .child(text_field(p, input)).into_any_element()
+                    ]),
+                    card(p, vec![
+                        row(p, t!("Simge"), current),
+                        h_flex()
+                            .gap_4()
+                            .py_1()
+                            .child(link_button(p, "url-icon", L::Palette, t!("Simge değiştir…")).on_click(cx.listener(move |v, _, window, cx| v.pick_icon(start.clone(), IconTarget::WebLink, window, cx))))
+                            .when(custom, |d| {
+                                d.child(link_button(p, "url-icon-reset", L::RotateCcw, t!("Varsayılana geri yükle")).on_click(cx.listener(|v, _, _, cx| {
+                                    v.web_icon = None;
+                                    cx.notify();
+                                })))
+                            })
+                            .into_any_element(),
+                    ]),
+                ]
+            }
             (Some(Err(e)), _) => vec![card(p, vec![row(p, t!("Hata"), e.clone())])],
             _ => vec![],
         }
@@ -1627,7 +1749,7 @@ impl PropsView {
                     h_flex()
                         .gap_4()
                         .py_1()
-                        .child(link_button(p, "lnk-icon", L::Palette, t!("Simge değiştir…")).on_click(cx.listener(move |v, _, window, cx| v.pick_icon(icon_start.clone(), true, window, cx))))
+                        .child(link_button(p, "lnk-icon", L::Palette, t!("Simge değiştir…")).on_click(cx.listener(move |v, _, window, cx| v.pick_icon(icon_start.clone(), IconTarget::Link, window, cx))))
                         .child(link_button(p, "lnk-open", L::FolderOpen, t!("Dosya konumunu aç")).on_click(move |_, _, cx| {
                             let dir = t2.parent().map(Path::to_path_buf).unwrap_or_else(|| t2.clone());
                             crate::workspace::route_ipc(dir.to_string_lossy().into_owned(), cx);
@@ -2037,7 +2159,7 @@ impl PropsView {
         };
         let start = self.folder_icon.clone().unwrap_or_else(|| (r"%SystemRoot%\System32\shell32.dll".to_string(), 3));
         let custom = self.folder_icon.is_some();
-        vec![
+        let mut cards = vec![
             card(
                 p,
                 vec![
@@ -2046,7 +2168,7 @@ impl PropsView {
                     h_flex()
                         .gap_4()
                         .py_1()
-                        .child(link_button(p, "dir-icon", L::Palette, t!("Simge değiştir…")).on_click(cx.listener(move |v, _, window, cx| v.pick_icon(start.clone(), false, window, cx))))
+                        .child(link_button(p, "dir-icon", L::Palette, t!("Simge değiştir…")).on_click(cx.listener(move |v, _, window, cx| v.pick_icon(start.clone(), IconTarget::Folder, window, cx))))
                         .when(custom, |d| {
                             d.child(link_button(p, "dir-icon-reset", L::RotateCcw, t!("Varsayılana geri yükle")).on_click(cx.listener(|v, _, _, cx| {
                                 v.folder_icon = None;
@@ -2057,7 +2179,25 @@ impl PropsView {
                 ],
             ),
             note(p, t!("Simge, klasöre bir desktop.ini dosyası yazılarak ayarlanır; Dosya Gezgini de aynı simgeyi gösterir.")),
-        ]
+        ];
+        if let Some(tags_input) = &self.folder_tags_input {
+            cards.push(card(
+                p,
+                vec![
+                    section(p, t!("Etiketler")),
+                    h_flex()
+                        .gap_3()
+                        .py_1()
+                        .items_center()
+                        .text_sm()
+                        .child(div().w(px(150.)).flex_shrink_0().text_color(p.text_secondary).child(t!("Etiketler")))
+                        .child(text_field(p, tags_input))
+                        .into_any_element(),
+                ],
+            ));
+            cards.push(note(p, t!("Etiketler, noktalı virgülle ayrılarak desktop.ini dosyasına yazılır; Dosya Gezgini de aynı etiketleri gösterir.")));
+        }
+        cards
     }
 }
 
@@ -2087,6 +2227,7 @@ fn load_one(p: &Path) -> Loaded {
         l.share = rf_win::fileinfo::share_of(p);
         if l.drive.is_none() {
             l.folder_icon = rf_win::folder_custom::folder_icon(p);
+            l.folder_tags = rf_win::folder_custom::folder_tags(p);
         }
     }
     if is_file {
@@ -2306,6 +2447,29 @@ fn note(p: &Palette, text: &str) -> AnyElement {
     div().text_xs().text_color(p.text_secondary).child(text.to_string()).into_any_element()
 }
 
+/// One program of the menu of "Change..." (Linux): picking it makes it the default for the file's type, and the row shows its name.
+#[cfg(target_os = "linux")]
+fn default_app_row(app: &rf_win::openwith::App, current: bool, ext: &str, view: WeakEntity<PropsView>, cx: &mut App) -> crate::fluent_menu::Item {
+    use crate::fluent_menu::{self, Item, MenuIcon};
+    // (set by the program's identity, never by its name: two programs can share one, issue 3725)
+    let (id, name, ext) = (app.id.clone(), app.name.clone(), ext.to_string());
+    let picture = app.icon.as_ref().map(|i| fluent_menu::shell_menu_icon(i, cx)).unwrap_or(MenuIcon::Lucide(L::AppWindow));
+    Item::action(app.name.clone(), picture, move |_, cx| {
+        if let Err(e) = rf_win::openwith::set_default(&ext, &id) {
+            log::warn!("default program {id:?} for .{ext}: {e:#}");
+            return;
+        }
+        let name = name.clone();
+        let _ = view.update(cx, |v, cx| {
+            if let Some(Ok(i)) = &mut v.info {
+                i.opens_with = Some(name);
+            }
+            cx.notify();
+        });
+    })
+    .checked(current)
+}
+
 fn link_button(p: &Palette, id: &'static str, icon: L, label: &'static str) -> Stateful<Div> {
     h_flex()
         .id(id)
@@ -2497,7 +2661,7 @@ impl Render for PropsView {
         let body: Vec<AnyElement> = match self.page {
             Page::General => self.render_general(&p, cx),
             Page::Shortcut => self.render_shortcut(&p, cx),
-            Page::WebShortcut => self.render_web_shortcut(&p),
+            Page::WebShortcut => self.render_web_shortcut(&p, cx),
             Page::Compat => self.render_compat(&p, cx),
             Page::Security => self.render_security(&p, cx),
             Page::Details => self.render_details(&p),
@@ -2587,6 +2751,8 @@ impl Render for PropsView {
                             .on_click(cx.listener(|v, _, window, cx| v.apply(false, window, cx))),
                     ),
             )
+            // (the menu of "Change..." is drawn inside the window on Linux, by the window that opened it)
+            .children(crate::fluent_menu::current(window, cx))
     }
 }
 

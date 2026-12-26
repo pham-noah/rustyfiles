@@ -543,6 +543,28 @@ fn status(code: u16) -> Result<(), CloudError> {
     }
 }
 
+/// What rclone says went wrong, for the log: the error's own words on one line, without the query of an address in it (a signed link or
+/// a token may stand there) and at most 300 characters.
+fn said_why(bytes: &[u8]) -> Option<String> {
+    let reply: Value = serde_json::from_slice(bytes).ok()?;
+    let mut out = String::new();
+    let mut in_query = false;
+    for word in reply.get("error")?.as_str()?.split_whitespace() {
+        if !out.is_empty() { out.push(' '); }
+        for c in word.chars() {
+            match c {
+                '?' if word.contains("://") => { in_query = true; out.push_str("?…"); }
+                '"' | '\'' | ')' | '>' => { in_query = false; out.push(c); }
+                _ if in_query => {}
+                _ => out.push(c),
+            }
+        }
+        in_query = false;
+    }
+    let out: String = out.chars().take(300).collect();
+    (!out.is_empty()).then_some(out)
+}
+
 fn decode_remotes(bytes: &[u8]) -> Result<Vec<String>, CloudError> {
     let reply: Value = serde_json::from_slice(bytes).map_err(|_| CloudError::InvalidReply)?;
     if reply.get("error").is_some() {
@@ -574,8 +596,14 @@ enum Request<'a> {
     Probe,
     Accounts,
     Providers,
+    /// A new account, or the sign-in of one that is there (`Setup::again`).
     Create(&'a account::Setup),
     Continue(&'a account::Setup, &'a str, &'a str),
+    /// Takes an account out of rclone's list of them; what is in the cloud stays.
+    Delete(&'a str),
+    /// rclone keeps a connection it has made, with the sign-in it was made with: MEASURED with 1.76.1, an account that was changed
+    /// went on showing the old place until this.
+    Forget,
     StopOAuth,
     Mount(&'a str, char, bool),
     Unmount(char),
@@ -597,8 +625,10 @@ impl Request<'_> {
         match self {
             Self::Probe | Self::Accounts => ("config/listremotes", json!({}), MAX_REPLY),
             Self::Providers => ("config/providers", json!({}), MAX_LIST),
-            Self::Create(setup) => ("config/create", setup.body(None), MAX_REPLY),
+            Self::Create(setup) => (if setup.is_again() { "config/update" } else { "config/create" }, setup.body(None), MAX_REPLY),
             Self::Continue(setup, state, result) => ("config/update", setup.body(Some((state, result))), MAX_REPLY),
+            Self::Delete(name) => ("config/delete", json!({"name": name}), MAX_REPLY),
+            Self::Forget => ("fscache/clear", json!({}), MAX_REPLY),
             Self::StopOAuth => ("config/oauthstop", json!({}), MAX_REPLY),
             Self::Mount(name, letter, read_only) => ("mount/mount", json!({
                 "fs": format!("{name}:"), "mountPoint": format!("{letter}:"),
@@ -637,7 +667,17 @@ impl RcClient {
             req = req.header("Authorization", self.authorization.as_ref());
         }
         let response = req.send(body.to_string()).map_err(http_error)?;
-        status(response.status().as_u16())?;
+        if let Err(e) = status(response.status().as_u16()) {
+            // the interface says only that the folder could not be read (issue 6333: a OneDrive that signs in and does not open, and
+            // nothing anywhere said why). Not for the account's setup: its answers, passwords among them, could stand in the error.
+            if e == CloudError::InvalidReply && !matches!(request, Request::Probe | Request::Create(_) | Request::Continue(..)) {
+                let bytes = response.into_body().into_with_config().limit(MAX_REPLY).read_to_vec().unwrap_or_default();
+                if let Some(why) = said_why(&bytes) {
+                    log::warn!("hyperdrive: {method}: {why}");
+                }
+            }
+            return Err(e);
+        }
         response.into_body().into_with_config().limit(limit).read_to_vec().map_err(http_error)
     }
 
@@ -988,6 +1028,12 @@ mod tests {
         assert!(http.config().proxy().is_none());
         assert_eq!(http.config().max_redirects(), 0);
         assert_eq!(status(302), Err(CloudError::InvalidReply));
+        // (the reason goes to the log: rclone's words, no query of an address)
+        let said = |e: &str| said_why(json!({"error": e, "status": 500}).to_string().as_bytes());
+        assert_eq!(said("unable to get drive_id and drive_type\n - run config").as_deref(), Some("unable to get drive_id and drive_type - run config"));
+        assert_eq!(said("Get \"https://graph.example/me?access_token=abc&x=1\": timeout, why?").as_deref(), Some("Get \"https://graph.example/me?…\": timeout, why?"));
+        assert_eq!(said(&"x".repeat(900)).map(|s| s.len()), Some(300));
+        assert_eq!((said_why(b"<html>"), said("")), (None, None));
         assert_eq!(status(401), Err(CloudError::Denied));
         assert_eq!(status(504), Err(CloudError::Timeout));
         assert_eq!(status(200), Ok(()));

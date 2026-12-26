@@ -94,8 +94,18 @@ pub fn init(cx: &mut App) {
             window.refresh();
             return;
         }
-        // Delete or Backspace alone: the command keeps no shortcut at all (not for a global hotkey's)
-        let clear = !quick_search && !usb_stop && matches!(ev.keystroke.key.as_str(), "delete" | "backspace") && !ev.keystroke.modifiers.modified();
+        // Del gives a command its own Del back (issue 6080)
+        let own = cx.global::<crate::settings::Settings>().keybindings.keys_of(&action).is_some();
+        if ev.keystroke.key == "delete" && !ev.keystroke.modifiers.modified() && del_comes_back(&action, own) {
+            cx.global_mut::<KeyCapture>().0 = None;
+            reset(&action, cx);
+            window.refresh();
+            return;
+        }
+        // Delete or Backspace alone: the command keeps no shortcut at all (not for a global hotkey's); one that has none gets the
+        // key itself (issue 6080)
+        let none = has_no_keys(&action, cx.global::<crate::settings::Settings>().keybindings.keys_of(&action));
+        let clear = !quick_search && !usb_stop && !none && matches!(ev.keystroke.key.as_str(), "delete" | "backspace") && !ev.keystroke.modifiers.modified();
         let Some(keys) = (if clear { Some(cleared_key(&action)) } else { keys_of(&ev.keystroke) }) else { return };
         cx.global_mut::<KeyCapture>().0 = None;
         if quick_search {
@@ -120,6 +130,30 @@ pub fn init(cx: &mut App) {
         window.refresh();
     })
     .detach();
+}
+
+/// Whether Delete, pressed while `action` is recorded, sets its built-in Del again instead of taking the shortcut away: only for a
+/// command that has Del of its own (Move to Recycle Bin), and only once it was changed or cleared (`own`). On an unchanged one
+/// Delete still clears.
+fn del_comes_back(action: &str, own: bool) -> bool {
+    own && crate::command_palette::shortcut_entries().iter().any(|(_, built_in, a)| a == action && *built_in == "Del")
+}
+
+/// Whether `action` has no shortcut now: `own`, the user's entry for it, is the cleared one, or there is neither one nor a built-in
+/// shortcut.
+pub(crate) fn has_no_keys(action: &str, own: Option<&str>) -> bool {
+    match own {
+        Some(keys) => is_cleared(keys),
+        None => crate::command_palette::shortcut_entries().iter().any(|(_, built_in, a)| a == action && built_in.is_empty()),
+    }
+}
+
+/// Takes the shortcut of `action` away: the row's own button, for the mouse (issue 6080).
+pub fn clear(action: &str, cx: &mut App) {
+    cancel(cx);
+    let action = action.to_string();
+    crate::settings::update(cx, |s| s.keybindings.record(&cleared_key(&action), &action));
+    crate::actions::rebind(cx);
 }
 
 pub fn start(action: String, cx: &mut App) {
@@ -226,6 +260,7 @@ const UNLISTED_KEYS: &[(&str, &str, &str)] = &[
     ("Tırnak içinde kopyala", "Ctrl+Alt+C", "CopyPathQuoted"),
     ("Sonraki alana geç", "Tab", "FocusNextPane"),
     ("Önceki alana geç", "Shift+Tab", "FocusPrevPane"),
+    ("Araç çubuğu", "Ctrl+Shift+B", "ToggleToolbar"),
     ("Numaralı sekmeye geç", "Ctrl+1", "SelectTab1"),
     ("Numaralı sekmeye geç", "Ctrl+2", "SelectTab2"),
     ("Numaralı sekmeye geç", "Ctrl+3", "SelectTab3"),
@@ -251,6 +286,23 @@ const UNLISTED_KEYS: &[(&str, &str, &str)] = &[
     ("Seçimi genişletme", "Shift+End", "ExtendLast"),
     ("Seçimi genişletme", "Shift+PageUp", "ExtendPageUp"),
     ("Seçimi genişletme", "Shift+PageDown", "ExtendPageDown"),
+];
+
+/// The other built-in keys (`actions::bind`) of commands Settings' list shows with one shortcut: (keys as shown, action name). A custom
+/// shortcut on them takes them over like the shown ones (issue 6322: Ctrl+R recorded for Recycle Bin, and Refresh lost it without a word).
+const SECOND_KEYS: &[(&str, &str)] = &[
+    ("Ctrl+R", "Refresh"),
+    ("Ctrl+D", "DeleteItems"),
+    ("Ctrl+Insert", "CopyItems"),
+    ("Shift+Insert", "PasteItems"),
+    ("Alt+D", "FocusAddress"),
+    ("Ctrl+E", "FocusSearch"),
+    ("Ctrl+PageDown", "NextTab"),
+    ("Ctrl+PageUp", "PrevTab"),
+    ("Menu", "ShowContextMenu"),
+    ("Ctrl++", "ZoomIn"),
+    ("Back", "GoBack"),
+    ("Forward", "GoForward"),
 ];
 
 /// The keys a menu shows beside a command it lists with its built-in keys `built_in` ("Ctrl+Shift+C"): the user's own when Settings ›
@@ -283,7 +335,7 @@ pub fn canon(shown: &str) -> String {
 }
 
 /// Commands whose keys another command has too: action name → the other command's label. The other one may be off the list
-/// ([`UNLISTED_KEYS`]).
+/// ([`UNLISTED_KEYS`]), and the keys may be ones the list does not show ([`SECOND_KEYS`]).
 /// `entries` is (label, built-in keys as shown, action name); a custom shortcut replaces the
 /// built-in one in the comparison.
 pub fn conflicts(entries: &[(&'static str, &'static str, String)], custom: &dyn Fn(&str) -> Option<String>) -> std::collections::HashMap<String, &'static str> {
@@ -291,6 +343,9 @@ pub fn conflicts(entries: &[(&'static str, &'static str, String)], custom: &dyn 
     // (one moved in settings.toml by hand has freed its built-in keys, as `custom` says; one cleared there has no keys at all)
     let unlisted = UNLISTED_KEYS.iter().filter(|(_, _, a)| !custom(a).is_some_and(|k| is_cleared(&k)));
     all.extend(unlisted.map(|&(label, keys, action)| (crate::i18n::t(label), keys, action.to_string())));
+    // (a command with keys of its own has none of its built-in ones)
+    let second = SECOND_KEYS.iter().filter(|(_, a)| custom(a).is_none());
+    all.extend(second.filter_map(|&(keys, action)| entries.iter().find(|(_, _, a)| a == action).map(|(label, _, a)| (*label, keys, a.clone()))));
     conflicts_on(&all, custom, &|digit| rf_win::keys::shifted_char(0x30 + digit as u16))
 }
 
@@ -335,6 +390,8 @@ fn conflicts_on(entries: &[(&'static str, &'static str, String)], custom: &dyn F
     let keys: Vec<Option<String>> = entries
         .iter()
         .map(|(_, built_in, action)| match custom(action) {
+            // no keys at all: two of these are not the same shortcut (issue 6080)
+            Some(k) if is_cleared(&k) => None,
             Some(k) => Some(typed_form(&canon(&pretty(&k)), shifted)),
             None if built_in.is_empty() => None,
             None => Some(typed_form(&canon(built_in), shifted)),
@@ -401,6 +458,34 @@ mod tests {
             _ => None,
         };
         assert!(super::conflicts(&entries, &moved).is_empty());
+    }
+
+    /// Issue 6080: New tab and New window, both without a shortcut, were marked as having the same one.
+    #[test]
+    fn commands_without_a_shortcut_do_not_clash() {
+        let entries = [("Yeni sekme", "Ctrl+T", "NewTab".to_string()), ("Yeni pencere", "Ctrl+N", "NewWindow".to_string())];
+        let cleared = |a: &str| Some(super::cleared_key(a));
+        assert!(super::conflicts(&entries, &cleared).is_empty());
+    }
+
+    /// Issue 6080: once taken away, Del could not be recorded for Move to Recycle Bin again.
+    #[test]
+    fn del_can_be_given_back_to_the_command_that_has_it() {
+        assert!(super::del_comes_back("DeleteItems", true));
+        assert!(!super::del_comes_back("DeleteItems", false), "unchanged: Delete takes it away");
+        assert!(!super::del_comes_back("NewTab", true));
+    }
+
+    /// Issue 6080: Delete and Backspace take a shortcut away, so they can be recorded only for a command that has none.
+    #[test]
+    fn a_command_has_no_keys_when_cleared_or_without_a_built_in_shortcut() {
+        assert!(super::has_no_keys("NewTab", Some(&super::cleared_key("NewTab"))));
+        assert!(!super::has_no_keys("NewTab", None), "its built-in Ctrl+T");
+        assert!(!super::has_no_keys("NewTab", Some("f9")));
+        let bare = crate::command_palette::shortcut_entries().into_iter().find(|(_, built_in, _)| built_in.is_empty());
+        if let Some((_, _, action)) = bare {
+            assert!(super::has_no_keys(&action, None), "{action}");
+        }
     }
 
     /// (a Discord report, 2026-12-04: Ctrl+Shift+2 recorded for another command was written "Ctrl+@" and nothing said that the
@@ -479,6 +564,45 @@ mod tests {
             assert!(actions.contains(&bound), "{bound}");
             assert!(listed.iter().all(|(_, _, a)| a != action), "{action} is on Settings' list");
         }
+    }
+
+    /// Issue 6322: Ctrl+R recorded for another command takes it from Refresh, whose row shows F5.
+    #[test]
+    fn a_custom_shortcut_on_a_commands_second_keys_is_reported() {
+        let entries = crate::command_palette::shortcut_entries();
+        let label = |action: &str| entries.iter().find(|(_, _, a)| a == action).unwrap().0;
+        for (keys, action) in super::SECOND_KEYS {
+            let recorded = super::canon(keys).replace("ctrl++", "ctrl-+").replace("ctrl+", "ctrl-").replace("alt+", "alt-").replace("shift+", "shift-");
+            let taken = |a: &str| (a == "NewTab").then(|| recorded.clone());
+            let c = super::conflicts(&entries, &taken);
+            assert_eq!(c.get("NewTab"), Some(&label(action)), "{keys}");
+            assert_eq!(c.get(*action), Some(&label("NewTab")), "{keys}");
+            // the other command moved to keys of its own, or left without any: these are free
+            for own in ["ctrl-alt-f9".to_string(), super::cleared_key(action)] {
+                let moved = |a: &str| if a == *action { Some(own.clone()) } else { taken(a) };
+                assert!(super::conflicts(&entries, &moved).is_empty(), "{keys}");
+            }
+        }
+    }
+
+    /// A key bound in `actions::bind` and unknown here could be taken from its command without a word (issue 6322).
+    #[test]
+    fn every_built_in_key_is_known_to_the_clash_check() {
+        // (Esc is not recorded; Backspace may be given away on purpose, issue 6080; the last three are the tree's and the dialogs' own Tab)
+        const OTHERS: &[&str] = &["ClearSelection", "BackspaceBack", "LeaveTree", "DialogNext", "DialogPrev"];
+        let entries = crate::command_palette::shortcut_entries();
+        let mut known: std::collections::HashSet<(String, &str)> = entries.iter().map(|(_, k, a)| (super::canon(k), a.as_str())).collect();
+        known.extend(super::UNLISTED_KEYS.iter().map(|(_, k, a)| (super::canon(k), *a)));
+        known.extend(super::SECOND_KEYS.iter().map(|(k, a)| (super::canon(k), *a)));
+        let source = include_str!("actions.rs").split("mod tests {").next().unwrap();
+        let mut seen = 0;
+        for rest in source.split("KeyBinding::new(\"").skip(1) {
+            let (keys, rest) = rest.split_once("\", ").unwrap();
+            let action = rest.split(',').next().unwrap();
+            seen += 1;
+            assert!(OTHERS.contains(&action) || known.contains(&(super::canon(&pretty(keys)), action)), "{keys} of {action}");
+        }
+        assert!(seen > 100, "{seen}");
     }
 
     #[test]

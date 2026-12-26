@@ -86,12 +86,33 @@ enum Outcome {
     Failed(String),
 }
 
+/// Linux: the list that asked for a network place to open elsewhere than in the tab in front, and the event it opens it with.
+#[cfg(target_os = "linux")]
+type OpenConnected = (WeakEntity<crate::folder_view::FolderView>, fn(Location) -> crate::folder_view::FolderEvent);
+
+/// Linux: why a network place did not open and what to do about it, with GVfs's own words after it (alone they said little:
+/// "Location is already mounted"). `server`: the place is a server whose shares could not be listed.
+#[cfg(target_os = "linux")]
+pub(crate) fn network_trouble(error: &str, server: bool) -> String {
+    use rf_win::gvfs::Trouble;
+    let said = match rf_win::gvfs::trouble(error) {
+        Trouble::Name => crate::t!("No computer with this name was found. Check the name, or use the computer's IP address."),
+        Trouble::NoAnswer => crate::t!("The computer does not answer. Check that it is on, on the same network, and shares folders."),
+        Trouble::NoGvfs => crate::t!("Network places need GVfs, which is not installed. Install it with its SMB part, then try again."),
+        Trouble::NoShare if !server => crate::t!("The computer has no shared folder with this name. Check the address."),
+        _ if server => crate::t!("The shared folders of this computer could not be listed. Open one directly in the address bar: smb://server/share"),
+        _ => crate::t!("The network place could not be opened. Check the address and try again."),
+    };
+    format!("{said}\n\n{error}")
+}
+
 impl Workspace {
     /// Linux: connects the network address `uri` through GVfs, off the UI thread, signed in with `password` when there is one,
     /// and opens the folder GVfs shows it at; the sidebar's network places are read again to list it. A place that wants a
-    /// login asks for the password, and asks again when the server refused it.
+    /// login asks for the password, and asks again when the server refused it. `open`: how the folder opens once it is there,
+    /// `None` for the tab in front.
     #[cfg(target_os = "linux")]
-    pub(super) fn connect_network_place(&mut self, uri: String, password: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn connect_network_place(&mut self, uri: String, password: Option<String>, open: Option<OpenConnected>, window: &mut Window, cx: &mut Context<Self>) {
         let u = uri.clone();
         let work = cx.background_spawn(async move {
             let limit = Duration::from_secs(30);
@@ -105,10 +126,16 @@ impl Workspace {
             let _ = this.update_in(cx, |ws, window, cx| match result {
                 Ok(dir) => {
                     ws.places.update(cx, |p, cx| p.refresh(cx));
-                    ws.navigate(Location::Path(dir), window, cx);
+                    match open {
+                        // (a list closed meanwhile opens nothing: what it asked for went with it)
+                        Some((view, event)) => {
+                            let _ = view.update(cx, |_, cx| cx.emit(event(Location::Path(dir))));
+                        }
+                        None => ws.navigate(Location::Path(dir), window, cx),
+                    }
                 }
-                Err(e) if rf_win::gvfs::wants_login(&e) => ws.ask_network_password(uri, rf_win::gvfs::login_refused(&e), window, cx),
-                Err(e) => crate::prompt::notice(crate::t!("Could not connect to the network place"), format!("{e:#}"), window, cx),
+                Err(e) if rf_win::gvfs::wants_login(&e) => ws.ask_network_password(uri, rf_win::gvfs::login_refused(&e), open, window, cx),
+                Err(e) => crate::prompt::notice(crate::t!("Could not connect to the network place"), network_trouble(&format!("{e:#}"), false), window, cx),
             });
         })
         .detach();
@@ -117,7 +144,7 @@ impl Workspace {
     /// Linux: the password of the network place `uri`, for the user GVfs signs in as (the address's, or the login's);
     /// `refused`: the last one was not accepted. Cancel or Escape leaves the place unconnected.
     #[cfg(target_os = "linux")]
-    fn ask_network_password(&mut self, uri: String, refused: bool, window: &mut Window, cx: &mut Context<Self>) {
+    fn ask_network_password(&mut self, uri: String, refused: bool, open: Option<OpenConnected>, window: &mut Window, cx: &mut Context<Self>) {
         use crate::prompt::{Button, Kind};
         let msg = if refused {
             crate::t!("The password was not accepted. Try again.")
@@ -135,8 +162,43 @@ impl Workspace {
                     if pw.is_empty() {
                         return Err(crate::t!("Parola boş olamaz").to_string());
                     }
-                    let uri = uri.clone();
-                    let _ = me.update(cx, |ws, cx| ws.connect_network_place(uri, Some(pw), window, cx));
+                    let (uri, open) = (uri.clone(), open.clone());
+                    let _ = me.update(cx, |ws, cx| ws.connect_network_place(uri, Some(pw), open, window, cx));
+                    Ok(())
+                }),
+                Button::cancel(),
+            ],
+            window,
+            cx,
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn ask_share_password(
+        &mut self,
+        root: String,
+        refused: bool,
+        tab: Entity<crate::folder_view::FolderView>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use crate::prompt::{Button, Kind};
+        let msg = if refused {
+            crate::t!("The password was not accepted. Try again.")
+        } else {
+            crate::t!("This place asks for a password. It is used for this connection only and is not saved.")
+        };
+        crate::prompt::show_secret(
+            format!("{} — {}", crate::t!("Parola"), rf_win::gvfs::login_target(&root)),
+            Some(msg.to_string()),
+            crate::t!("Parola").to_string(),
+            vec![
+                Button::new(crate::t!("Tamam"), Kind::Primary, move |text, _window, cx| {
+                    let pw = text.unwrap_or_default();
+                    if pw.is_empty() {
+                        return Err(crate::t!("Parola boş olamaz").to_string());
+                    }
+                    let _ = tab.update(cx, |view, cx| view.set_network_share_password(root.clone(), pw, cx));
                     Ok(())
                 }),
                 Button::cancel(),
@@ -178,7 +240,7 @@ impl Workspace {
         #[cfg(target_os = "linux")]
         if rf_win::gvfs::is_uri(&text) {
             self.focus_active(window, cx);
-            self.connect_network_place(text.trim().to_string(), None, window, cx);
+            self.connect_network_place(text.trim().to_string(), None, None, window, cx);
             cx.notify();
             return;
         }

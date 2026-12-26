@@ -26,6 +26,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use gpui::*;
+use rf_ui::FluentBuilder as _;
 use rf_win::dock::lang_hint::{self as rules, Anchor, SwitchWatch};
 use rf_win::dock::layout::Rect;
 use rf_win::dock::panel as geo;
@@ -302,12 +303,14 @@ impl HintView {
 }
 
 impl Render for HintView {
-    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if self.code.is_empty() {
             return div().size_full().into_any_element();
         }
+        let font = host::dock_font(cx);
         div()
             .size_full()
+            .when_some(font, |d, f| d.font_family(f))
             .opacity(self.opacity)
             .flex()
             .items_center()

@@ -145,6 +145,26 @@ pub fn at_trailing_edge<E: Styled>(el: E, rtl: bool) -> E {
     if rtl { el.left_0() } else { el.right_0() }
 }
 
+/// The opposite of [`at_trailing_edge`]: where a column begins.
+pub fn at_leading_edge<E: Styled>(el: E, rtl: bool) -> E {
+    if rtl { el.right_0() } else { el.left_0() }
+}
+
+/// An element `width` wide, standing just past the edge a column ends at.
+pub fn past_trailing_edge<E: Styled>(el: E, width: f32, rtl: bool) -> E {
+    if rtl { el.left(gpui::px(-width)) } else { el.right(gpui::px(-width)) }
+}
+
+/// The key a Left or Right arrow stands for in a row or a tree that runs along the text: right to left, Left goes on and Right goes
+/// back. Every other key is itself.
+pub fn key_along_reading(key: &str, rtl: bool) -> &str {
+    match key {
+        "left" if rtl => "right",
+        "right" if rtl => "left",
+        _ => key,
+    }
+}
+
 /// How much wider a drag of its handle from `from` to `to` makes a column. The pointer's place is never mirrored, and right to left
 /// a column grows to the left. (issue 5608)
 pub fn widened(from: f32, to: f32, rtl: bool) -> f32 {
@@ -246,5 +266,13 @@ mod tests {
         assert_eq!(size_after_name("3.70 غيغابايت"), "\u{202B}3.70 غيغابايت\u{202C}");
         assert_eq!(size_after_name("3.70 GB"), "3.70 GB");
         assert_eq!(size_after_name("3,70 ГБ"), "3,70 ГБ");
+    }
+
+    #[test]
+    fn only_left_and_right_change_with_the_reading_direction() {
+        for (key, rtl) in [("left", "right"), ("right", "left"), ("up", "up"), ("home", "home"), ("enter", "enter")] {
+            assert_eq!(key_along_reading(key, true), rtl);
+            assert_eq!(key_along_reading(key, false), key);
+        }
     }
 }

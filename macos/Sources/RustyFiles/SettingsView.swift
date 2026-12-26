@@ -255,7 +255,7 @@ enum SettingsContent {
                                         "Shortcut that opens rustyfiles from any app", "HyperSearch", "Shortcut that opens HyperSearch", "Bar look", "Bar position",
                                         "Open disks when they're connected"])
         case .integration:
-            return pick(advancedRows(), ["Default file manager", "Open archives with rustyfiles"])
+            return pick(advancedRows(), ["Default file manager", "Open archives with rustyfiles", "Terminal command"])
         case .operations:
             return pick(advancedRows(), ["Show progress", "Clear finished operations", "Notify when long operations finish"])
         case .theme:

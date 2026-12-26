@@ -446,7 +446,7 @@ trở lại nếu có sự cố, và gỡ cài đặt sẽ trả mọi thứ v�
   bo tròn góc.
 - **Kiểu Dock** (Cài đặt › Dock): các đảo tách rời hoặc một thanh liền, và các ứng dụng có thể nằm sát ngay
   cạnh Start và tìm kiếm.
-- **HyperIsland** (Cài đặt › Dock › HyperIsland, mặc định tắt): đảo giữa vươn lên trên để
+- **HyperIsland** (Cài đặt › Dock › HyperIsland, mặc định tắt): một viên nang nổi lên phía trên đảo giữa để
   hiện điều vừa thay đổi: âm lượng, độ sáng, bài hát vừa phát (có thanh tua), tai
   nghe, bộ sạc, ngôn ngữ bàn phím, ổ USB đã rút an toàn được, và các lượt sao chép,
   di chuyển, tải xuống dài kèm tiến độ.

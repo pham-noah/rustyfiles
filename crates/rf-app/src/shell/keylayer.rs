@@ -80,8 +80,30 @@ pub fn combos_wanted(win_key: bool, mode: Option<ShellMode>) -> bool {
     win_key && mode == Some(ShellMode::Shell)
 }
 
-fn windows_switcher_takes_full_screen(exclusive_fullscreen: bool, mode: Option<ShellMode>) -> bool {
-    exclusive_fullscreen && mode != Some(ShellMode::Shell)
+/// Whether the registered `Win+Shift+S` backup hotkey should be held: always in Shell mode (unless left to other programs), and also
+/// beside Explorer when both our desktop cover and hidden taskbar are running, since Explorer stops answering `Win+Shift+S` there
+/// (issue 6350). If Explorer still owns the chord in Beside mode, Windows refuses the duplicate registration without conflict.
+pub fn snip_backup_wanted(role: Role, win_key: bool, mode: Option<ShellMode>, s: &Settings) -> bool {
+    if role != Role::Dock || !win_key || s.dock_leave_win_shift_s {
+        return false;
+    }
+    match mode {
+        Some(ShellMode::Shell) => true,
+        Some(ShellMode::Beside) => {
+            crate::dock::parts::runs(s, crate::dock::parts::Part::Desktop)
+                && crate::dock::parts::runs(s, crate::dock::parts::Part::Taskbar)
+        }
+        None => false,
+    }
+}
+
+/// Whether Windows' own Alt+Tab switcher should handle the foreground window instead of ours.
+/// Exclusive D3D apps stand down only beside Explorer; full-screen Store (UWP) apps in immersive
+/// bands stand down in Shell mode too, because a Store app can only enter immersive full screen
+/// while Explorer or ShellAppRuntime.exe is running (and both host Windows' native switcher),
+/// whereas a desktop-band switcher cannot paint over or take focus from Band 8/10.
+fn windows_switcher_takes_full_screen(exclusive_d3d: bool, immersive_fullscreen: bool, mode: Option<ShellMode>) -> bool {
+    immersive_fullscreen || (exclusive_d3d && mode != Some(ShellMode::Shell))
 }
 
 /// Beside Explorer a history switch is enough. As the shell we still require our Start shortcut.
@@ -823,9 +845,11 @@ fn apply(cx: &mut App, role: Role) {
     let (emoji, history) = (owner && emoji, owner && history);
     let win_search = cx.try_global::<Settings>().is_some_and(|s| s.dock_win_search);
     let (snip_left, win_v_left) = cx.try_global::<Settings>().map_or((false, false), |s| keys_left(s, combos, history));
-    // (the same chord as a registered hotkey: the hook does not see keys pressed over a program running as administrator; not while
-    // the key is left to other programs, design 6.11)
-    crate::snip::set_backup_hotkey(combos && !snip_left, cx);
+    // (the same chord as a registered hotkey: the hook does not see keys pressed over a program running as administrator, and beside
+    // Explorer with desktop cover and hidden taskbar Explorer leaves Win+Shift+S unregistered, issue 6350; not while left to other
+    // programs, design 6.11)
+    let snip_backup = cx.try_global::<Settings>().is_some_and(|s| snip_backup_wanted(role, win, mode, s));
+    crate::snip::set_backup_hotkey(snip_backup, cx);
     // (Alt+` left to the program in front: issue 4712)
     let grave_left = cx.try_global::<Settings>().is_some_and(|s| s.dock_switcher_leave_grave);
     let (own_cc, own_notes) = cx.try_global::<Settings>().map_or((false, false), |s| (s.dock_own_control_centre, s.dock_own_notifications));
@@ -961,7 +985,7 @@ fn start(cx: &mut App, role: Role) {
     // stamps the heartbeat. The worker gets one request per reply and exits when
     // the host drops its task, even if the first install is still in progress.
     let (tick, mut ticks) = futures::channel::mpsc::unbounded::<()>();
-    let (report, mut reports) = futures::channel::mpsc::unbounded::<(Arc<Shared>, bool, bool, Beat)>();
+    let (report, mut reports) = futures::channel::mpsc::unbounded::<(Arc<Shared>, bool, bool, bool, Beat)>();
     cx.background_executor().spawn(async move {
         let mut service = KeyService::system(deliver, log_only);
         if let Err(e) = service.start_disarmed() {
@@ -971,18 +995,19 @@ fn start(cx: &mut App, role: Role) {
         let mut result = Beat::Idle;
         loop {
             shared.set_remote(rf_win::winkey::remote::foreground_is_remote_client());
-            let full = rf_win::dock::fullscreen::exclusive_d3d();
+            let exclusive_d3d = rf_win::dock::fullscreen::exclusive_d3d();
+            let immersive_fullscreen = rf_win::dock::fullscreen::foreground_is_immersive_fullscreen();
             let live = service.installed() && shared.delivery_available();
-            if report.unbounded_send((shared.clone(), live, full, result)).is_err() || ticks.next().await.is_none() {
+            if report.unbounded_send((shared.clone(), live, exclusive_d3d, immersive_fullscreen, result)).is_err() || ticks.next().await.is_none() {
                 break;
             }
             result = service.check_hook();
         }
     }).detach();
     let beat = cx.spawn(async move |cx| {
-        while let Some((shared, live, full, result)) = reports.next().await {
+        while let Some((shared, live, exclusive_d3d, immersive_fullscreen, result)) = reports.next().await {
             cx.update(|cx| {
-                shared.beat(windows_switcher_takes_full_screen(full, super::live::current()));
+                shared.beat(windows_switcher_takes_full_screen(exclusive_d3d, immersive_fullscreen, super::live::current()));
                 let host = cx.global_mut::<KeysHost>();
                 let changed = host.shared.is_none() || host.installed != live;
                 host.shared = Some(shared);
@@ -1074,7 +1099,7 @@ mod tests {
     }
 
     // (explicit names: `super::*` would bring in the toolkit's own `test` attribute, which replaces the standard one)
-    use super::{Actions, Settings, clip_panel_takes, combos_wanted, handle, is_windows_start, keys_left, log_only_from, ready_line, wanted, windows_switcher_takes_full_screen};
+    use super::{Actions, Settings, clip_panel_takes, combos_wanted, handle, is_windows_start, keys_left, log_only_from, ready_line, snip_backup_wanted, wanted, windows_switcher_takes_full_screen};
     use rf_win::shellhost::input_panel::View;
     use rf_win::switcher::chord::{Effect, Scope};
     use rf_win::winkey::fakes::FakeCanary;
@@ -1606,12 +1631,39 @@ mod tests {
     }
 
     #[test]
+    fn win_shift_s_backup_hotkey_covers_beside_with_cover_and_hidden_taskbar() {
+        use super::Role;
+        use rf_win::shellhost::ShellMode::{Beside, Shell};
+        let cover_and_bar = Settings { dock_enabled: true, shell_desktop_cover: true, shell_hide_taskbar: true, ..Default::default() };
+        let cover_only = Settings { dock_enabled: true, shell_desktop_cover: true, shell_hide_taskbar: false, ..Default::default() };
+        let bar_only = Settings { dock_enabled: true, shell_desktop_cover: false, shell_hide_taskbar: true, ..Default::default() };
+        let left = Settings { dock_leave_win_shift_s: true, ..cover_and_bar.clone() };
+        assert!(snip_backup_wanted(Role::Dock, true, Some(Shell), &Settings::default()));
+        assert!(!snip_backup_wanted(Role::Dock, true, Some(Shell), &left));
+        assert!(snip_backup_wanted(Role::Dock, true, Some(Beside), &cover_and_bar));
+        assert!(!snip_backup_wanted(Role::Dock, true, Some(Beside), &cover_only));
+        assert!(!snip_backup_wanted(Role::Dock, true, Some(Beside), &bar_only));
+        assert!(!snip_backup_wanted(Role::Dock, true, Some(Beside), &left));
+        assert!(!snip_backup_wanted(Role::Dock, false, Some(Beside), &cover_and_bar));
+        assert!(!snip_backup_wanted(Role::Dock, true, None, &cover_and_bar));
+        assert!(!snip_backup_wanted(Role::Main, true, Some(Beside), &cover_and_bar));
+    }
+
+    #[test]
     fn an_exclusive_full_screen_program_keeps_alt_tab_for_windows_only_while_explorer_is_there() {
         use rf_win::shellhost::ShellMode::{Beside, Shell};
-        assert!(windows_switcher_takes_full_screen(true, Some(Beside)), "Explorer's switcher takes an exclusive full-screen program out of full screen");
-        assert!(windows_switcher_takes_full_screen(true, None), "the host has not looked yet: left to Windows, as before");
-        assert!(!windows_switcher_takes_full_screen(true, Some(Shell)), "as the shell nothing else answers Alt+Tab: ours opens");
-        assert!(!windows_switcher_takes_full_screen(false, Some(Beside)) && !windows_switcher_takes_full_screen(false, Some(Shell)), "a borderless full-screen window (not exclusive) never takes Alt+Tab for Windows");
+        assert!(windows_switcher_takes_full_screen(true, false, Some(Beside)), "Explorer's switcher takes an exclusive full-screen program out of full screen");
+        assert!(windows_switcher_takes_full_screen(true, false, None), "the host has not looked yet: left to Windows, as before");
+        assert!(!windows_switcher_takes_full_screen(true, false, Some(Shell)), "as the shell nothing else answers Alt+Tab for exclusive D3D: ours opens");
+        assert!(!windows_switcher_takes_full_screen(false, false, Some(Beside)) && !windows_switcher_takes_full_screen(false, false, Some(Shell)), "a borderless full-screen window (not exclusive) never takes Alt+Tab for Windows");
+    }
+
+    #[test]
+    fn a_fullscreen_store_app_keeps_alt_tab_for_windows_in_both_beside_and_shell_mode() {
+        use rf_win::shellhost::ShellMode::{Beside, Shell};
+        assert!(windows_switcher_takes_full_screen(false, true, Some(Beside)), "Beside mode hands off to Explorer's switcher");
+        assert!(windows_switcher_takes_full_screen(false, true, Some(Shell)), "Shell mode hands off to ShellAppRuntime's native switcher");
+        assert!(windows_switcher_takes_full_screen(false, true, None), "before mode is known: left to Windows");
     }
 
     #[test]

@@ -192,6 +192,12 @@ const RESERVED: [&str; 30] = [
     "LPT²", "LPT³",
 ];
 
+/// Whether Windows keeps this name for a device (CON, NUL, COM1, `COM¹`...), whatever comes after its first dot.
+pub fn is_device_name(name: &str) -> bool {
+    let base = name.split('.').next().unwrap_or("").trim_end().to_uppercase();
+    RESERVED.contains(&base.as_str())
+}
+
 /// Validates a single file name against Windows rules.
 /// File Explorer's rule for several items renamed to one name (discussion 1214): when every new name is the same, they become
 /// "name (1)", "name (2)", ... in order, the number before the extension ("photo (2).jpg"). `None` when the names differ (a pattern
@@ -227,8 +233,7 @@ pub fn validate(name: &str) -> Result<(), RenameError> {
     if name.ends_with('.') || name.ends_with(' ') {
         return Err(RenameError::TrailingDotSpace);
     }
-    let base = name.split('.').next().unwrap_or("").trim_end().to_uppercase();
-    if RESERVED.contains(&base.as_str()) {
+    if is_device_name(name) {
         return Err(RenameError::Reserved);
     }
     // Windows counts a name in UTF-16 units, not characters: 128 emoji are 256 units and cannot be made.
@@ -397,14 +402,21 @@ pub fn plan(pairs: &[(String, String)], tmp: impl Fn(usize) -> String) -> Vec<St
 /// A name typed or pasted with characters Windows does not allow, made into one it does, the way a person would have written it:
 /// a colon becomes " - " ("Episode 1: The Beginning" is "Episode 1 - The Beginning"), a slash, a backslash and a bar become "-" (so
 /// "1/2" stays readable as "1-2" instead of turning into "12"), a double quote becomes a single one, and `* ? < >` and control
-/// characters go. Runs of spaces are made one, and the spaces and dots Windows takes off a name's end go too, as do the spaces in
-/// front of the extension ("doc2   .docx" is "doc2.docx", as File Explorer makes it: a name pasted from a page or a mail often brings
-/// them). A name that is fine is given back as it is.
+/// characters go, with the second of two spaces that only meet because of it. Spaces typed one after another stay, as in File
+/// Explorer (issue 6318). The spaces and dots Windows takes off a name's end go too, as do the spaces in front of the extension
+/// ("doc2   .docx" is "doc2.docx", as File Explorer makes it: a name pasted from a page or a mail often brings them). A name that
+/// is fine is given back as it is.
 ///
 /// Issue 370: a single such character made the rename fail, and what had been typed was lost. Explorer only says the name is wrong.
 pub fn tidy_name(name: &str) -> String {
     let mut out = String::with_capacity(name.len() + 8);
+    // a character was just taken out or a colon spelled out: a space now would stand beside one it was not typed beside
+    let mut joined = false;
     for c in name.chars() {
+        if c == ' ' && joined && out.ends_with(' ') {
+            continue;
+        }
+        joined = matches!(c, ':' | '*' | '?' | '<' | '>') || (c as u32) < 0x20;
         match c {
             ':' => out.push_str(if out.ends_with(' ') { "- " } else { " - " }),
             '/' | '\\' | '|' => out.push('-'),
@@ -414,13 +426,7 @@ pub fn tidy_name(name: &str) -> String {
             c => out.push(c),
         }
     }
-    let mut single = String::with_capacity(out.len());
-    for c in out.chars() {
-        if !(c == ' ' && single.ends_with(' ')) {
-            single.push(c);
-        }
-    }
-    let name = single.trim_start().trim_end_matches([' ', '.']);
+    let name = out.trim_start().trim_end_matches([' ', '.']);
     // (only before the last dot, and not when nothing else is in front of it: " .gitignore" lost its space above already)
     match name.rfind('.') {
         Some(dot) if name[..dot].ends_with(' ') && !name[..dot].trim_end().is_empty() => format!("{}{}", name[..dot].trim_end(), &name[dot..]),
@@ -489,6 +495,41 @@ pub fn apply_edit(name: &str, edit: &Edit) -> String {
     out
 }
 
+/// The length of the extension `text` shows (its dot counted), for a name that had `original` (with its dot; empty for a folder, a name
+/// without one, or where the list hides it). While `original` is still at the end it is that, so a name whose stem was deleted
+/// (".png") keeps it; once the extension itself was edited it is what follows the last dot. Pure.
+fn shown_ext_len(text: &str, original: &str) -> usize {
+    if original.is_empty() {
+        0
+    } else if text.ends_with(original) {
+        original.len()
+    } else {
+        text.rfind('.').filter(|dot| *dot > 0).map_or(0, |dot| text.len() - dot)
+    }
+}
+
+/// The edit that turned the leading name `before` into `after`, done to `name`. An edit in front of the leading name's extension is made
+/// in front of this name's own one and never reaches into it: counted over the whole name, deleting a long .mp4's name took the
+/// extension off a shorter .png beside it (Discord, 2026-12-25). An edit of the extension itself is made as [`apply_edit`] places it.
+/// `name_ext`, `lead_ext`: the extensions the two names had at the start ([`shown_ext_len`]). `replaced`: the text the edit took out, where
+/// the box knows it: a whole name typed over is a new name for all of them. Told from the two texts alone, "Report" typed over with "R"
+/// was a deletion at the end, and the other names kept their letters (Discord, 2026-12-25). Pure.
+pub fn carry_edit(name: &str, name_ext: &str, before: &str, after: &str, lead_ext: &str, replaced: Option<&str>) -> String {
+    let (stem, ext) = before.split_at(before.len() - shown_ext_len(before, lead_ext));
+    let all = !before.is_empty() && replaced == Some(before);
+    let Some(after_stem) = after.strip_suffix(ext) else {
+        if all {
+            return after.to_string();
+        }
+        return apply_edit(name, &edit_between(before, after));
+    };
+    let (own, keep) = name.split_at(name.len() - shown_ext_len(name, name_ext));
+    if all || (!stem.is_empty() && replaced == Some(stem)) {
+        return format!("{after_stem}{keep}");
+    }
+    apply_edit(own, &edit_between(stem, after_stem)) + keep
+}
+
 /// The tokens the in-place rename can insert ({n:02}, {today}, {created}, {date}), filled in for one item: `n` is its place in the
 /// view (from 1), the dates are the item's own. Other braces stay as they are.
 pub fn fill_tokens(text: &str, n: i64, modified_ms: i64, created_ms: i64) -> String {
@@ -539,6 +580,9 @@ mod tests {
         assert_eq!(tidy_name("doc2   .docx"), "doc2.docx", "spaces before the extension go, as in File Explorer");
         assert_eq!(tidy_name("a .b.txt"), "a .b.txt", "only before the last dot");
         assert_eq!(tidy_name("photo 1 . jpg"), "photo 1. jpg");
+        assert_eq!(tidy_name("Beethoven  Symphony No. 5"), "Beethoven  Symphony No. 5", "typed spaces stay (issue 6318)");
+        assert_eq!(tidy_name("Beethoven  Symphony: No. 5"), "Beethoven  Symphony - No. 5", "also where something else is tidied");
+        assert_eq!(tidy_name("this * that"), "this that", "no double space where a character went");
         assert_eq!(tidy_name("???"), "", "nothing left: the caller says so");
     }
 
@@ -565,6 +609,57 @@ mod tests {
         assert_eq!(all(&["abcdef", "ab"], "abcdef", "abf"), ["abf", "ab"]);
         // characters, not bytes
         assert_eq!(all(&["Özet", "Çiçek"], "Özet", "zet"), ["zet", "içek"]);
+    }
+
+    /// Discord, 2026-12-25: a video and a screenshot renamed together, and the screenshot lost its ".png".
+    #[test]
+    fn an_edit_of_the_name_leaves_every_extension() {
+        // each keystroke is an edit of its own, as the box reports them
+        fn typed(lead: &str, lead_ext: &str, others: &[(&str, &str)], steps: &[&str]) -> Vec<String> {
+            let mut before = lead.to_string();
+            let mut names: Vec<String> = others.iter().map(|(n, _)| n.to_string()).collect();
+            for now in steps {
+                for (n, (_, ext)) in names.iter_mut().zip(others) {
+                    *n = carry_edit(n, ext, &before, now, lead_ext, None);
+                }
+                before = now.to_string();
+            }
+            names
+        }
+        let others = [("Shot.png", ".png"), ("A much longer name.jpeg", ".jpeg")];
+        // the name deleted at once, then a new one typed, a dot in it
+        assert_eq!(typed("Recording.mp4", ".mp4", &others, &[".mp4"]), [".png", ".jpeg"]);
+        assert_eq!(typed("Recording.mp4", ".mp4", &others, &[".mp4", "4.mp4", "4..mp4", "4. .mp4", "4. M.mp4"]), ["4. M.png", "4. M.jpeg"]);
+        // deleted one Backspace after another
+        let back: Vec<String> = (0..9).rev().map(|n| format!("{}.mp4", &"Recording"[..n])).collect();
+        assert_eq!(typed("Recording.mp4", ".mp4", &others, &back.iter().map(String::as_str).collect::<Vec<_>>()), [".png", ".jpeg"]);
+        // typed at the end, a dot too: in front of every extension
+        assert_eq!(typed("a.mp4", ".mp4", &others, &["a..mp4", "a.2.mp4"]), ["Shot.2.png", "A much longer name.2.jpeg"]);
+        // the leading item is a folder (or its extension is hidden): the files keep theirs
+        assert_eq!(typed("Trip", "", &others, &["P", "Pa"]), ["Pa.png", "Pa.jpeg"]);
+        // a dot in a folder's name, and in a name whose extension the list hides, is no extension
+        assert_eq!(typed("a.mp4", ".mp4", &[("v1.2", "")], &["a_x.mp4"]), ["v1.2_x"]);
+        // the extension itself edited in the leading name: placed as before
+        assert_eq!(typed("a.txt", ".txt", &[("bb.txt", ".txt")], &["a.tx", "a.t", "a.", "a.m", "a.md"]), ["bb.md"]);
+    }
+
+    /// Discord, 2026-12-25: Ctrl+A and a new name that shares its first or last letter with the old one.
+    #[test]
+    fn a_whole_name_typed_over_is_the_new_name_of_all() {
+        let carry = |name: &str, ext: &str, before: &str, after: &str, lead: &str, replaced: &str| carry_edit(name, ext, before, after, lead, Some(replaced));
+        // the name part selected, its first letter typed again
+        assert_eq!(carry("Shot.png", ".png", "Report.mp4", "R.mp4", ".mp4", "Report"), "R.png");
+        // and its last one
+        assert_eq!(carry("Shot.png", ".png", "Report.mp4", "t.mp4", ".mp4", "Report"), "t.png");
+        // folders, or hidden extensions: the box holds the name alone
+        assert_eq!(carry("Holiday", "", "Trip", "T", "", "Trip"), "T");
+        // the extension selected as well: gone from the leading name, and from the others
+        assert_eq!(carry("Shot.png", ".png", "Report.mp4", "R", ".mp4", "Report.mp4"), "R");
+        // pasted over with a name that has the same extension: the others keep their own
+        assert_eq!(carry("Shot.png", ".png", "Report.mp4", "Rome.mp4", ".mp4", "Report.mp4"), "Rome.png");
+        // a part typed over, or one letter deleted, is an edit in place as before
+        assert_eq!(carry("Shot 1.png", ".png", "Report 1.mp4", "Report 2.mp4", ".mp4", "1"), "Shot 2.png");
+        assert_eq!(carry("Shot.png", ".png", "Report.mp4", "Repor.mp4", ".mp4", "t"), "Sho.png");
     }
 
     #[test]

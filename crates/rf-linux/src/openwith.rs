@@ -37,6 +37,107 @@ pub fn handlers(ext: &str) -> Vec<App> {
         .collect()
 }
 
+/// The name of the program that opens `path` when it is double-clicked: the first of the programs offered for its
+/// extension (the desktop's default). `None` for a file with no extension or no program (Properties shows "Not selected").
+pub fn default_app_name(path: &Path) -> Option<String> {
+    default_app_in(path, &Dirs::from_env())
+}
+
+fn default_app_in(path: &Path, dirs: &Dirs) -> Option<String> {
+    let ext = path.extension()?.to_str()?;
+    apps_for(ext, dirs).into_iter().next().map(|e| e.name)
+}
+
+/// Makes the program `id` (a `.desktop` file id) the one that opens files of `ext`'s type: the user's `mimeapps.list` gets it as the
+/// default and among the added programs (a program that does not list the type is then still offered), and it is no longer
+/// among the removed ones. The rest of the file is kept as it was.
+pub fn set_default(ext: &str, id: &str) -> anyhow::Result<()> {
+    set_default_in(ext, id, &Dirs::from_env())
+}
+
+fn set_default_in(ext: &str, id: &str, dirs: &Dirs) -> anyhow::Result<()> {
+    let ext = ext.trim_start_matches('.');
+    let mime = mime_of(ext, &dirs.data).ok_or_else(|| anyhow::anyhow!("no file type is known for .{ext}"))?;
+    let dir = dirs.config.first().filter(|d| d.is_absolute()).ok_or_else(|| anyhow::anyhow!("no config folder"))?;
+    let mut path = dir.join("mimeapps.list");
+    // (a list kept in a dotfiles repository is a link: the file it points to is written, the link stays)
+    if let Ok(real) = std::fs::canonicalize(&path) {
+        path = real;
+    }
+    let old = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        // (a list that cannot be read is not replaced by one with a single line)
+        Err(e) => return Err(e.into()),
+    };
+    let text = with_default(&old, &mime, id);
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let scratch = path.with_file_name(format!("mimeapps.list.rf-{}", std::process::id()));
+    std::fs::write(&scratch, text)?;
+    if let Err(e) = std::fs::rename(&scratch, &path) {
+        let _ = std::fs::remove_file(&scratch);
+        return Err(e.into());
+    }
+    Ok(())
+}
+
+/// `text` (a `mimeapps.list`) with `id` as the default for `mime`, added to its associations and not removed.
+fn with_default(text: &str, mime: &str, id: &str) -> String {
+    let t = edit_list(text, "Default Applications", mime, |_| vec![id.to_string()]);
+    let t = edit_list(&t, "Added Associations", mime, |mut l| {
+        if !l.iter().any(|x| x == id) {
+            l.push(id.to_string());
+        }
+        l
+    });
+    edit_list(&t, "Removed Associations", mime, |l| l.into_iter().filter(|x| x != id).collect())
+}
+
+/// Changes the programs listed for `mime` in `[section]`: `change` gets them (none when the line is not there) and returns the
+/// new list; an empty one takes the line out. Every other line stays where it is; a missing section is added at the end.
+fn edit_list(text: &str, section: &str, mime: &str, change: impl Fn(Vec<String>) -> Vec<String>) -> String {
+    let join = |lines: Vec<String>| lines.join("\n") + "\n";
+    let mut lines: Vec<String> = text.lines().map(String::from).collect();
+    let header = format!("[{section}]");
+    let Some(start) = lines.iter().position(|l| l.trim() == header) else {
+        let list = change(Vec::new());
+        if !list.is_empty() {
+            if lines.last().is_some_and(|l| !l.trim().is_empty()) {
+                lines.push(String::new());
+            }
+            lines.push(header);
+            lines.push(format!("{mime}={};", list.join(";")));
+        }
+        return join(lines);
+    };
+    let end = lines[start + 1..].iter().position(|l| l.trim_start().starts_with('[')).map_or(lines.len(), |i| start + 1 + i);
+    let hit = (start + 1..end).find(|&i| lines[i].split_once('=').is_some_and(|(k, _)| k.trim() == mime));
+    let old: Vec<String> = hit
+        .and_then(|i| lines[i].split_once('='))
+        .map(|(_, v)| v.split(';').map(str::trim).filter(|x| !x.is_empty()).map(String::from).collect())
+        .unwrap_or_default();
+    let list = change(old);
+    let line = format!("{mime}={};", list.join(";"));
+    match (hit, list.is_empty()) {
+        (Some(i), true) => {
+            lines.remove(i);
+        }
+        (Some(i), false) => lines[i] = line,
+        (None, true) => {}
+        (None, false) => {
+            // (after the section's last line, before the blank lines that lead to the next one)
+            let mut at = end;
+            while at > start + 1 && lines[at - 1].trim().is_empty() {
+                at -= 1;
+            }
+            lines.insert(at, line);
+        }
+    }
+    join(lines)
+}
+
 /// "Choose another app": every program that opens files and is shown in the desktop's app list, by name, but the ones
 /// `handlers(ext)` offers already. Linux has no chooser of its own to hand this to (the portal's needs a window of the
 /// desktop's toolkit to sit on), so the menu lists them.
@@ -153,7 +254,7 @@ pub(crate) struct Dirs {
 }
 
 impl Dirs {
-    fn from_env() -> Dirs {
+    pub(crate) fn from_env() -> Dirs {
         let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
         let var = |name: &str| std::env::var_os(name).filter(|v| !v.is_empty());
         let list = |name: &str, default: &str| -> Vec<PathBuf> {
@@ -188,7 +289,22 @@ pub(crate) fn apps_for(ext: &str, dirs: &Dirs) -> Vec<Entry> {
         return Vec::new();
     }
     let Some(mime) = mime_of(ext, &dirs.data) else { return Vec::new() };
-    let types = with_parents(&mime, &dirs.data);
+    apps_for_mime(&mime, dirs)
+}
+
+/// Opens `path` with the desktop's program for `mime`, for a file whose extension names another type (#5961).
+/// False when there is none or it did not start.
+pub(crate) fn open_as(mime: &str, path: &Path) -> bool {
+    let dirs = Dirs::from_env();
+    let Some(entry) = apps_for_mime(mime, &dirs).into_iter().next() else { return false };
+    let dir = path.parent();
+    command_lines(&entry, std::slice::from_ref(&path.to_path_buf()))
+        .iter()
+        .all(|argv| argv.split_first().is_some_and(|(program, args)| crate::shell::spawn_detached(Path::new(program), args, dir).is_ok()))
+}
+
+fn apps_for_mime(mime: &str, dirs: &Dirs) -> Vec<Entry> {
+    let types = with_parents(mime, &dirs.data);
     let lists = MimeApps::read(dirs);
     let lang = std::env::var("LC_ALL").or_else(|_| std::env::var("LC_MESSAGES")).or_else(|_| std::env::var("LANG")).unwrap_or_default();
 
@@ -607,6 +723,71 @@ mod tests {
         assert!(apps_for(".unknown", &dirs).is_empty());
         // (F4's text editor is plain text's first program: here the one the user added)
         assert_eq!(text_editor_in(&dirs).map(|e| e.name).as_deref(), Some("Pad"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn the_default_app_of_a_path_is_the_first_one_offered_for_its_extension() {
+        let root = scratch("default-app");
+        let (cfg, data) = (root.join("config"), root.join("data"));
+        let apps = data.join("applications");
+        std::fs::create_dir_all(data.join("mime")).unwrap();
+        std::fs::create_dir_all(&apps).unwrap();
+        std::fs::create_dir_all(&cfg).unwrap();
+        std::fs::write(data.join("mime/globs2"), "50:text/plain:*.txt\n").unwrap();
+        for (id, name) in [("a.desktop", "Alpha"), ("b.desktop", "Beta")] {
+            std::fs::write(apps.join(id), format!("[Desktop Entry]\nType=Application\nName={name}\nExec={id} %f\n")).unwrap();
+        }
+        std::fs::write(apps.join("mimeinfo.cache"), "[MIME Cache]\ntext/plain=a.desktop;b.desktop;\n").unwrap();
+        let dirs = Dirs { config: vec![cfg.clone()], data: vec![data] };
+        assert_eq!(default_app_in(Path::new("/x/note.txt"), &dirs).as_deref(), Some("Alpha"));
+        std::fs::write(cfg.join("mimeapps.list"), "[Default Applications]\ntext/plain=b.desktop\n").unwrap();
+        assert_eq!(default_app_in(Path::new("/x/NOTE.TXT"), &dirs).as_deref(), Some("Beta"));
+        assert_eq!(default_app_in(Path::new("/x/noext"), &dirs), None);
+        assert_eq!(default_app_in(Path::new("/x/file.unknown"), &dirs), None);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_default_is_set_in_its_section_and_the_rest_of_the_list_stays() {
+        let old = "[Added Associations]\ntext/plain=code.desktop;\n\n[Default Applications]\n# mine\nvideo/mp4=mpv.desktop\ntext/plain=code.desktop;\n\n[Removed Associations]\ntext/plain=pad.desktop;gone.desktop;\n";
+        let new = with_default(old, "text/plain", "pad.desktop");
+        assert_eq!(
+            new,
+            "[Added Associations]\ntext/plain=code.desktop;pad.desktop;\n\n[Default Applications]\n# mine\nvideo/mp4=mpv.desktop\ntext/plain=pad.desktop;\n\n[Removed Associations]\ntext/plain=gone.desktop;\n"
+        );
+        // (the same choice again changes nothing)
+        assert_eq!(with_default(&new, "text/plain", "pad.desktop"), new);
+    }
+
+    #[test]
+    fn a_default_is_added_to_a_list_that_has_none_for_the_type_or_no_sections_at_all() {
+        let new = with_default("[Default Applications]\nvideo/mp4=mpv.desktop\n\n[Added Associations]\n", "image/png", "viewer.desktop");
+        assert_eq!(new, "[Default Applications]\nvideo/mp4=mpv.desktop\nimage/png=viewer.desktop;\n\n[Added Associations]\nimage/png=viewer.desktop;\n");
+        assert_eq!(with_default("", "image/png", "v.desktop"), "[Default Applications]\nimage/png=v.desktop;\n\n[Added Associations]\nimage/png=v.desktop;\n");
+    }
+
+    #[test]
+    fn a_chosen_program_becomes_the_first_one_offered() {
+        let root = scratch("set-default");
+        let (cfg, data) = (root.join("config"), root.join("data"));
+        let apps = data.join("applications");
+        std::fs::create_dir_all(data.join("mime")).unwrap();
+        std::fs::create_dir_all(&apps).unwrap();
+        std::fs::write(data.join("mime/globs2"), "50:text/plain:*.txt\n").unwrap();
+        for (id, name) in [("a.desktop", "Alpha"), ("b.desktop", "Beta")] {
+            std::fs::write(apps.join(id), format!("[Desktop Entry]\nType=Application\nName={name}\nExec={id} %f\n")).unwrap();
+        }
+        std::fs::write(apps.join("mimeinfo.cache"), "[MIME Cache]\ntext/plain=a.desktop;b.desktop;\n").unwrap();
+        let dirs = Dirs { config: vec![cfg.clone()], data: vec![data] };
+        assert_eq!(default_app_in(Path::new("/x/n.txt"), &dirs).as_deref(), Some("Alpha"));
+        // (the config folder does not exist yet: it is made)
+        set_default_in("txt", "b.desktop", &dirs).unwrap();
+        assert_eq!(default_app_in(Path::new("/x/n.txt"), &dirs).as_deref(), Some("Beta"));
+        set_default_in(".txt", "a.desktop", &dirs).unwrap();
+        assert_eq!(default_app_in(Path::new("/x/n.txt"), &dirs).as_deref(), Some("Alpha"));
+        assert!(set_default_in("nosuchtype", "a.desktop", &dirs).is_err());
+        assert!(std::fs::read_dir(&cfg).unwrap().all(|e| e.unwrap().file_name() == "mimeapps.list"), "no scratch file is left");
         let _ = std::fs::remove_dir_all(&root);
     }
 

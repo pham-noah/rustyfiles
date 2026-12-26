@@ -445,7 +445,7 @@ terug als er iets misgaat, en bij het verwijderen wordt alles teruggezet.
   voor afgeronde hoeken.
 - **Dockstijl** (Instellingen › Dock): losse eilanden of één balk, en de apps kunnen direct naast
   Start en zoeken staan.
-- **HyperIsland** (Instellingen › Dock › HyperIsland, standaard uit): het middelste eiland groeit omhoog om te
+- **HyperIsland** (Instellingen › Dock › HyperIsland, standaard uit): boven het middelste eiland verschijnt een capsule om te
   laten zien wat er net is veranderd: het volume, de helderheid, het nummer dat begon (met een zoekbalk), een
   headset, de oplader, de toetsenbordtaal, een USB-station dat veilig kan worden verwijderd, en lange
   kopieeracties, verplaatsingen en downloads met hun voortgang.

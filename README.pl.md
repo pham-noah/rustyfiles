@@ -446,7 +446,7 @@ jeśli coś pójdzie nie tak, a odinstalowanie przywraca wszystko do poprzednieg
   zaokrąglonych narożników.
 - **Styl Docka** (Ustawienia › Dock): osobne wyspy lub jeden pasek, a aplikacje mogą stać tuż obok
   przycisku Start i wyszukiwania.
-- **HyperIsland** (Ustawienia › Dock › HyperIsland, domyślnie wyłączone): środkowa wyspa rośnie w górę, aby
+- **HyperIsland** (Ustawienia › Dock › HyperIsland, domyślnie wyłączone): nad środkową wyspą pojawia się kapsułka, aby
   pokazać, co się właśnie zmieniło: głośność, jasność, utwór, który się zaczął (z paskiem przewijania),
   zestaw słuchawkowy, ładowarka, język klawiatury, dysk USB, który można bezpiecznie usunąć, oraz długie kopiowania,
   przenoszenia i pobierania wraz z postępem.
